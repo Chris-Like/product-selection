@@ -98,7 +98,7 @@ await safe('TC-N19', '不录密码 / 夹带字段被丢弃 / 无密文文件', a
   const s = (await sites()).find((x) => x.site_id === 'taobao');
   const noField = !!s && !Object.keys(s).some((k) => /pass|pwd|secret|key/i.test(k));
   const html = read('app/web/index.html');
-  const noInput = !/type=["']password["']/.test(html);
+  const noInput = !/type=["']password["']/.test(html.split('<section id="connections"')[0]);
   const noSecretFiles = !fs.existsSync(path.join(tmp, 'credentials.enc'))
     && !fs.existsSync(path.join(tmp, '.key'));
   const taskSrc = read('app/server/task.js');

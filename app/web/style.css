@@ -378,6 +378,7 @@ button.product-link:hover:not(:disabled) { background: transparent; color: #003e
 .professional-plan-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
 .professional-plan-form > label { display: flex; flex-direction: column; gap: 6px; color: var(--text); font-size: 13px; min-width: 0; }
 .professional-plan-form > label:first-child { grid-column: 1 / -1; }
+.professional-plan-form > label[hidden] { display: none; }
 .professional-plan-form .inline-actions { grid-column: 1 / -1; margin: 0; }
 .task-routes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .task-route { min-height: 78px; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 3px; text-align: left; }

@@ -33,7 +33,8 @@ async function request(method, pathname, body) {
   if (!payload.ok) throw new Error(`${payload.message || '请求失败'}${payload.hint ? `：${payload.hint}` : ''}`);
   const data = payload.data;
   if (command === 'import-research' && data?.id) {
-    data.workbench_url = `http://127.0.0.1:${b.port}/?report=${encodeURIComponent(data.id)}#${data.provider}-research`;
+    const view = ['amazon', 'tiktok_shop', 'ozon'].includes(data.platform) ? data.platform : `${data.provider}-research`;
+    data.workbench_url = `http://127.0.0.1:${b.port}/?report=${encodeURIComponent(data.id)}#${view}`;
   }
   if (command === 'retail-search') {
     for (const row of data) if (row.report) row.workbench_url = `http://127.0.0.1:${b.port}/?report=${encodeURIComponent(row.report.id)}#retail-research`;

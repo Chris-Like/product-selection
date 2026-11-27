@@ -44,4 +44,24 @@ test('两种宿主数据通过受保护的桥接入库，与网页写入口隔�
   assert.deepEqual(new Set(results.map((item) => item.provider)), new Set(['fastmoss', 'linkfox']));
   assert.equal(results.find((item) => item.provider === 'fastmoss').items[0].units_sold, 0);
   assert.equal(results.every((item) => item.origin === 'host_supplied'), true);
+  assert.equal((await call('POST', bridge, agent, { ...report, provider: 'linkfox', platform: 'ozon', market: 'RU' })).value.ok, true);
+  const filtered = (await call('GET', '/api/provider-research?provider=linkfox&platform=ozon', {})).value.data;
+  assert.deepEqual(filtered.map(({ platform, market }) => [platform, market]), [['ozon', 'RU']]);
+
+  const requestId = '9987f421-312d-49ba-ba42-a138ce408daa';
+  assert.equal((await call('POST', bridge, agent, {
+    ...report, request_id: requestId, coverage: '关键词搜索第一页', caveat: '缺少配送费',
+    items: [{ ...report.items[0], sales_basis: '近 7 天销量', sales_is_estimate: true }],
+  })).value.ok, true);
+  const byRequest = `/api/provider-research?provider=fastmoss&platform=tiktok_shop&request=${requestId}`;
+  const matching = (await call('GET', byRequest, {})).value.data;
+  assert.equal(matching.length, 1);
+  assert.equal(matching[0].coverage, '关键词搜索第一页');
+  assert.equal(matching[0].caveat, '缺少配送费');
+  assert.equal(matching[0].items[0].sales_basis, '近 7 天销量');
+  assert.equal(matching[0].items[0].sales_is_estimate, true);
+  assert.equal(matching[0].items[0].units_sold, 0);
+  assert.deepEqual((await call('GET', byRequest.replace('fastmoss', 'linkfox'), {})).value.data, []);
+  assert.deepEqual((await call('GET', byRequest.replace('tiktok_shop', 'amazon'), {})).value.data, []);
+  assert.deepEqual((await call('GET', byRequest.replace(requestId, 'no-match'), {})).value.data, []);
 });

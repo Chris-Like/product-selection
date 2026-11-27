@@ -17,6 +17,7 @@
     "playwright": "1.64.0"
   },
   "dependencies": {
-    "echarts": "6.1.0"
+    "echarts": "6.1.0",
+    "read-excel-file": "^9.3.20"
   }
 }

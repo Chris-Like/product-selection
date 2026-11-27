@@ -10,6 +10,7 @@ const MIME = Object.freeze({
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 });
 
 /** 只服务 app/web 和固定的图表依赖。 */

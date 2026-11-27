@@ -18,11 +18,22 @@ import { createAssistantHost } from './assistant-host.js';
 import { generateCodexSelection } from './codex-selection.js';
 import { createTaobaoAlliance } from './taobao-alliance.js';
 import { retailCsvItems } from '../core/service/retail-csv.js';
+import { previewRetailWorkbook } from '../core/service/retail-xlsx.js';
+import { createDirectResearch } from './direct-research.js';
+import { queryFastMossViaCodex } from './fastmoss-codex.js';
 import { createCollector } from '../collector/run.js';
 import { loadPlaywright, browserUsable } from '../collector/driver.js';
 import { failure } from '../core/shared/errors.js';
 
-export async function createTaskRuntime({ repos, paths, generateSelection = generateCodexSelection }) {
+const fixedLoginSites = {
+  taobao: { name: '淘宝', host: 'taobao.com', url: 'https://www.taobao.com/' },
+  xiaohongshu: { name: '小红书', host: 'xiaohongshu.com', url: 'https://www.xiaohongshu.com/explore' },
+  douyin: { name: '抖音', host: 'douyin.com', url: 'https://www.douyin.com/' },
+  pinduoduo: { name: '拼多多', host: 'yangkeduo.com', url: 'https://mobile.yangkeduo.com/' },
+};
+
+export async function createTaskRuntime({ repos, paths, generateSelection = generateCodexSelection, direct = createDirectResearch(),
+  fastMossQuery = queryFastMossViaCodex }) {
   const common = {
     snapshots: repos.SnapshotRepository,
     events: repos.EventRepository,
@@ -121,7 +132,8 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
 
   const handlers = {
     ASSISTANT_HOST_UPDATE: (command) => host.update(command.host),
-    PROVIDER_RESEARCH_SAVE: (command) => providerResearch.save(command.report),
+    PROVIDER_RESEARCH_SAVE: (command) => providerResearch.save(command.report, { direct: command.direct === true }),
+    PROVIDER_RESEARCH_DISPLAY: (command) => providerResearch.addDisplayDetails(command.reportId, command.items),
     SITE_ADD: (c) => {
       const s = c.site || {};
       // 显式白名单：密码类字段一律丢弃，配置页不录密码、服务端不存密码
@@ -159,10 +171,30 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       const pw = await loadPlaywright();
       if (!pw || !(await browserUsable(pw))) return failure('PLAYWRIGHT_MISSING', { site: c.siteId });
       const siteRes = await repos.SiteRepository.get(c.siteId);
-      const site = siteRes.ok ? siteRes.data : {};
+      let site = siteRes.ok ? siteRes.data : null;
+      const fixed = Object.hasOwn(fixedLoginSites, c.siteId) ? fixedLoginSites[c.siteId] : null;
+      if (fixed) {
+        const { name, host } = fixed;
+        if (!site?.terms_checked && c.termsChecked !== true) {
+          return err('RULE_MISSING', `尚未确认${name}条款`, `在基础配置勾选已核验${name}条款`);
+        }
+        if (!site) {
+          const added = await repos.SiteRepository.add({ site_id: c.siteId, name, host, terms_checked: true });
+          if (!added.ok) return added;
+          site = added.data;
+        } else if (site.deleted_at) {
+          const restored = await repos.SiteRepository.restore(c.siteId);
+          if (!restored.ok) return restored;
+        }
+        const updated = await repos.SiteRepository.update(c.siteId, { enabled: c.siteId === 'taobao', terms_checked: true,
+          name, host, login_url: '' });
+        if (!updated.ok) return updated;
+        site = updated.data;
+      }
+      site ||= {};
       const ruleRes = await repos.RuleRepository.get(c.siteId, site.rule_version || 'v1');
       const rule = ruleRes.ok ? ruleRes.data : {};
-      const url = c.url || site.login_url || (rule.login_urls || [])[0]
+      const url = fixed?.url || c.url || site.login_url || (rule.login_urls || [])[0]
         || (rule.entry_urls || [])[0] || (site.host ? `https://${site.host}/` : null);
       let intervalMs = 1500;
       try {
@@ -290,9 +322,43 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   }
 
   return Object.freeze({
+    directResearchStatus: direct.status,
+    configureDirectResearch: direct.configure,
+    directResearchSearch: async (input) => {
+      const result = await direct.search(input);
+      if (!result.ok || !result.data) return result;
+      return submit({ type: 'PROVIDER_RESEARCH_SAVE', direct: true, report: providerReportInput(result.data) });
+    },
+    hostResearchSearch: async (input) => {
+      const market = input?.market;
+      const query = typeof input?.query === 'string' ? input.query.trim() : '';
+      const limit = input?.limit;
+      if (input?.platform !== 'tiktok_shop' || typeof market !== 'string' ||
+        !/^(US|GB|DE|JP|TH|ID|VN|MY|PH|SG|MX|BR|ES|FR|IT)$/.test(market) ||
+        !query || query.length > 80 || ![10, 20].includes(limit)) {
+        return err('STORAGE_FAILED', '当前仅支持 TikTok Shop 后台查询', '检查平台、站点和关键词');
+      }
+      const result = await fastMossQuery({ market, query, limit }, { workspace: paths.root });
+      if (!result.ok || !result.data) return result;
+      return submit({ type: 'PROVIDER_RESEARCH_SAVE', report: providerReportInput(result.data) });
+    },
     retailStatus: () => ok({ configured: alliance.configured }),
+    retailWorkbook: async (input) => {
+      if (!['taobao', 'tmall', 'jd', 'pinduoduo', 'douyin', 'xiaohongshu', 'other_cn'].includes(input?.platform)) {
+        return err('STORAGE_FAILED', '请选择导入平台', '从国内平台页打开导入');
+      }
+      let preview;
+      try { preview = await previewRetailWorkbook(input.workbook); }
+      catch (error) { return err('STORAGE_FAILED', error.message, '下载模板并检查表格格式'); }
+      if (input.confirm !== true) return ok(preview);
+      if (!preview.items.length) return err('STORAGE_FAILED', '表格中没有可导入的有效行', '按预览提示修改后重新上传');
+      return submit({ type: 'PROVIDER_RESEARCH_SAVE', report: providerReportInput({
+        provider: 'retail_csv', platform: input.platform, market: 'CN', query: 'Excel 候选',
+        tool: 'Excel 导入', window: '见各条记录', items: preview.items,
+      }) });
+    },
     retailImport: async (input) => {
-      if (!['taobao', 'tmall', 'jd', 'pinduoduo', 'douyin', 'other_cn'].includes(input?.platform) ||
+      if (!['taobao', 'tmall', 'jd', 'pinduoduo', 'douyin', 'xiaohongshu', 'other_cn'].includes(input?.platform) ||
         typeof input.source !== 'string' || !input.source.trim() ||
         typeof input.observedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(input.observedAt) ||
         Number.isNaN(Date.parse(input.observedAt)) ||
@@ -334,10 +400,11 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       return ok(results);
     },
     assistantHost: host.status,
+    fastMossStatus: host.fastMossStatus,
     startAssistantJob,
     assistantJob: (id) => ok(assistantJobs.get(id) || null),
     workBuddyHandoff: host.workBuddy,
-    providerReports: () => providerResearch.list(),
+    providerReports: providerResearch.list,
     guidedStatus: async (id) => {
       const research = await services.analysis.getResearch(id);
       if (!research.ok || !research.data.draft?.requirements) {

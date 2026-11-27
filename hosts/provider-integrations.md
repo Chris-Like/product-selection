@@ -2,9 +2,9 @@
 
 ## 国内零售
 
-专业工作台的「国内零售」可查询淘宝联盟、导入 UTF-8 CSV，并打开结果中的商品原页核验。CSV 表头示例为 `title,price,currency,price_type,spec,url,id`。至少填写标题及商品标识或链接，币种留空按人民币处理。导入时同时记录数据提供者、站点和观察日期。需要预算筛选时，系统使用人民币展示价或估价。
+在「基础配置」登录淘宝并查看第三方连接说明。国内平台页可下载 Excel 模板，上传后预览行级错误，再确认导入有效行。淘宝页也提供站内采集和淘宝联盟查询。
 
-申请接口权限后，在本机服务进程的环境中设置 `AUTO_PICK_TBK_APP_KEY`、`AUTO_PICK_TBK_APP_SECRET`、`AUTO_PICK_TBK_SESSION`、`AUTO_PICK_TBK_ADZONE_ID` 并重启。查询使用淘宝联盟的推广商品池，价格字段是联盟估价。没有权限时可以用授权导出的 CSV。 [淘宝开放平台接口文档](https://developer.alibaba.com/docs/api.htm?apiId=64758)
+申请接口权限后，在本机服务进程的环境中设置 `AUTO_PICK_TBK_APP_KEY`、`AUTO_PICK_TBK_APP_SECRET`、`AUTO_PICK_TBK_SESSION`、`AUTO_PICK_TBK_ADZONE_ID` 并重启。查询使用淘宝联盟的推广商品池，价格字段是联盟估价。 [淘宝开放平台接口文档](https://developer.alibaba.com/docs/api.htm?apiId=64758)
 
 ## 选品助手使用的 AI
 
@@ -14,6 +14,8 @@
 - **WorkBuddy** 使用第三方应用开放平台登记的应用身份生成一次性预填链接。启动本机服务前，在服务进程的环境中提供 `AUTO_PICK_WORKBUDDY_APP_ID`、`AUTO_PICK_WORKBUDDY_KEY_ID`、`AUTO_PICK_WORKBUDDY_KEY_FILE`。最后一项是 RSA-2048 PEM 私钥的绝对路径，放在仓库外。用户在 WorkBuddy 官方中间页确认打开后，可在对话核对并发送。未配置时可复制需求。 [WorkBuddy 第三方应用指南](https://open.workbuddy.cn/docs/third-party-app)
 
 FastMoss 与 LinkFox 的数据授权仍在各宿主中完成。
+
+TikTok Shop 页点「查商品」时，选品台通过本机 Codex CLI 后台调用已有的 FastMoss MCP OAuth 授权，结果直接展示在平台页。在「基础配置 → 第三方连接」可检查登记状态。LinkFox 在当前免密钥方式下保留历史报告，官方 Amazon 和 Ozon 搜索 Skill 需要 API Key。
 
 ## FastMoss
 

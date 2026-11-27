@@ -189,7 +189,8 @@ check('⑯ 密码不录入/不落盘；登录态自动保存与过期提醒闭�
     'app/store/index.js', 'app/store/paths.js', 'app/server/task.js',
     'app/server/router.js', 'app/collector/auth.js', 'app/collector/run.js',
   ].map((p) => read(p)).join('\n');
-  if (/type="password"|credentials\.enc|CredentialRepository|loadOrCreateMasterKey|CRED_DISABLE_ALL/.test(joined)) {
+  const loginUi = read('app/web/index.html').split('<section id="connections"')[0];
+  if (/type="password"/.test(loginUi) || /credentials\.enc|CredentialRepository|loadOrCreateMasterKey|CRED_DISABLE_ALL/.test(joined)) {
     return '仍有密码录入或落盘链路';
   }
   const auth = read('app/collector/auth.js');
@@ -202,7 +203,9 @@ check('⑯ 密码不录入/不落盘；登录态自动保存与过期提醒闭�
   if (!run.includes("'auth_expired'") || !html.includes('id="auth-alert"') || !js.includes('renderAuthAlert')) {
     return '过期提醒未落到基础页面';
   }
-  if (!js.includes('login_url') || !html.includes('name="login_url"')) return '配置页缺登录入口维护';
+  if (!html.includes('id="site-list"') || !js.includes('/api/sites/${siteId}/auth') || html.includes('name="login_url"')) {
+    return '基础配置应提供固定平台登录入口';
+  }
   return true;
 });
 

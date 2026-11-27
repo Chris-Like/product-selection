@@ -35,9 +35,21 @@ const updateProductChart = createResultChart($('product-chart'));
 const returnSession = new URLSearchParams(location.search).get('assistant');
 let effectivePlanLoaded = false;
 let researchSession = null;
-const workspaceTitles = { tasks: '选品任务', results: '商品结果', 'retail-research': '国内零售',
-  'fastmoss-research': 'FastMoss 趋势', 'linkfox-research': 'LinkFox 选品与货源', config: '基础配置' };
+const domesticPlatforms = { taobao: '淘宝', pinduoduo: '拼多多', douyin: '抖音', xiaohongshu: '小红书' };
+const crossBorderPlatforms = { amazon: '亚马逊', tiktok_shop: 'TikTok Shop', ozon: 'Ozon' };
+const workspaceTitles = { tasks: '选品任务', results: '商品结果', 'retail-research': '国内导入记录',
+  'fastmoss-research': 'FastMoss 趋势', 'linkfox-research': '全部 LinkFox 报告', config: '基础配置',
+  ...domesticPlatforms, ...crossBorderPlatforms };
+const reportRequests = new Map();
 let workspaceView = 'tasks';
+let workbookPreview = null;
+
+function resetWorkbookPreview() {
+  workbookPreview = null;
+  $('retail-preview').hidden = true;
+  clearNode($('retail-preview-errors'));
+  $('retail-feedback').textContent = '';
+}
 const POLL_MS = 1000; // 示例值，待确认
 const AUTH_POLL_MAX = 60; // 示例值，待确认：登录窗口状态轮询最多 60 次
 
@@ -343,13 +355,34 @@ function showWorkspace(view, updateUrl = true) {
   $('tab-workbench').classList.toggle('active', !isConfig);
   $('tab-config').setAttribute('aria-selected', String(isConfig));
   $('tab-workbench').setAttribute('aria-selected', String(!isConfig));
-  for (const section of document.querySelectorAll('[data-workspace-view]')) section.hidden = section.dataset.workspaceView !== view;
+  const isDomestic = Object.hasOwn(domesticPlatforms, view);
+  const isCrossBorder = Object.hasOwn(crossBorderPlatforms, view);
+  const showTaobaoSearch = view === 'taobao' || view === 'retail-research';
+  for (const section of document.querySelectorAll('[data-workspace-view]')) {
+    const panel = section.dataset.workspaceView;
+    section.hidden = !(panel === view ||
+      (isDomestic && panel === 'retail-research') ||
+      (view === 'taobao' && panel === 'tasks') ||
+      (isCrossBorder && panel === 'platform-research') ||
+      (isCrossBorder && panel === 'linkfox-research') ||
+      (view === 'tiktok_shop' && panel === 'fastmoss-research'));
+  }
+  $('retail-search').hidden = !showTaobaoSearch;
+  document.querySelector('[data-reports="taobao_alliance"]').hidden = !showTaobaoSearch;
+  $('retail-platform-field').hidden = isDomestic;
+  $('retail-import-form').elements.platform.disabled = isDomestic;
+  if (previous !== view) resetWorkbookPreview();
+  $('linkfox-report-title').textContent = isCrossBorder ? `${workspaceTitles[view]} · LinkFox 报告` : 'LinkFox 选品与货源报告';
   for (const link of document.querySelectorAll('[data-workspace-link]')) {
     if (link.dataset.workspaceLink === view) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
-  if (view === 'retail-research') void loadRetailView();
-  if (view === 'fastmoss-research' || view === 'linkfox-research') void loadProviderReports(view.split('-')[0]);
+  if (view === 'retail-research' || isDomestic) void loadRetailView(showTaobaoSearch);
+  if (view === 'fastmoss-research' || view === 'tiktok_shop') void loadProviderReports('fastmoss');
+  if (view === 'linkfox-research' || isCrossBorder) void loadProviderReports('linkfox');
+  if (isCrossBorder) configureResearchForm(view);
+  if (view === 'tiktok_shop' || isConfig) void loadFastMossConnection();
+  if (isConfig) void loadConnectionStatus();
   if (previous !== view && updateUrl) window.scrollTo(0, 0);
 }
 
@@ -374,101 +407,57 @@ const AUTH_LABEL = {
 };
 
 async function loadSites() {
-  const r = await api('/api/sites');
+  const result = await api('/api/sites');
   const box = $('site-list');
   clearNode(box);
-  const list = r.data || [];
-  if (!list.length) {
-    box.appendChild(el('div', { class: 'hint', text: '还没有站点。新增一个、勾选「已核验条款」后手动启用；这里不需要录入密码。' }));
-    return;
-  }
-  for (const s of list) {
-    const account = el('input', { value: s.account_label || '', placeholder: '账户标识', 'aria-label': '账户标识' });
-    const loginUrl = el('input', { value: s.login_url || '', placeholder: '登录页地址（留空打开站点首页）', 'aria-label': '登录页地址' });
-    const terms = el('input', { type: 'checkbox', 'aria-label': '已核验条款' });
-    terms.checked = Boolean(s.terms_checked);
-    const st = s.auth_status || 'unknown';
-    const needAuth = st === 'expired' || st === 'captcha_blocked';
-    const authKind = st === 'valid' ? 'ok' : needAuth ? 'warn' : '';
-
-    const row = el('div', {
-      class: `row site-row${needAuth ? ' attention' : ''}`,
-      id: `site-row-${s.site_id}`,
-      ...(needAuth ? { tabindex: '0' } : {}),
-    }, [
-      el('span', { class: 'grow', text: `${s.name}（${s.site_id}）` }),
-      el('span', { class: 'footnote', text: s.host }),
-      tag(s.enabled ? '已启用' : '已停用', s.enabled ? 'ok' : ''),
-      tag(`登录态：${AUTH_LABEL[st] || st}`, authKind),
-      el('label', { class: 'footnote' }, [terms, ' 已核验']),
-      account,
-      loginUrl,
-      el('button', {
-        class: 'ghost', text: '保存',
-        onclick: async () => {
-          const out = await post('/api/command', {
-            type: 'SITE_UPDATE', siteId: s.site_id,
-            patch: { account_label: account.value, login_url: loginUrl.value, terms_checked: terms.checked },
-          });
-          report(out, '已保存');
-          await loadSites();
-        },
-      }),
-      el('button', {
-        class: 'ghost', text: s.enabled ? '停用' : '启用',
-        onclick: async () => {
-          const out = await post('/api/command', { type: 'SITE_TOGGLE', siteId: s.site_id, enabled: !s.enabled });
-          report(out);
-          await loadSites();
-        },
-      }),
-      el('button', {
-        class: 'ghost', text: needAuth ? '重新登录授权' : '登录',
-        onclick: async () => {
-          const out = await post(`/api/sites/${encodeURIComponent(s.site_id)}/auth`, {});
-          report(out, '已打开浏览器窗口，请本人在里面登录或扫码；登录后关掉窗口即可自动保存');
-          if (out.ok) startAuthPoll();
-          await loadSites(); await loadState();
-        },
-      }),
-      el('button', {
-        class: 'ghost', text: '确认已登录',
-        onclick: async () => {
-          const out = await post(`/api/sites/${encodeURIComponent(s.site_id)}/auth/finish`, {});
-          report(out, '登录态（cookies）已保存到本机');
-          await loadSites(); await loadState();
-        },
-      }),
-      el('button', {
-        class: 'ghost', text: '取消登录',
-        onclick: async () => {
-          const out = await post(`/api/sites/${encodeURIComponent(s.site_id)}/auth/cancel`, {});
-          report(out, '已取消本次登录，原有登录态未改动');
-          await loadSites(); await loadState();
-        },
-      }),
-      el('button', {
-        class: 'ghost danger', text: '删除',
-        onclick: async () => {
-          const out = await post('/api/command', { type: 'SITE_REMOVE', siteId: s.site_id });
-          report(out, '已移入可恢复区，点「恢复」或按 Ctrl/⌘+Z 可救回');
-          await loadSites();
-        },
-      }),
-    ]);
-    box.appendChild(row);
+  if (!result.ok) { report(result); return; }
+  for (const [siteId, name] of Object.entries(domesticPlatforms)) {
+    const site = result.data.find(({ site_id }) => site_id === siteId);
+    box.append(renderLoginRow(siteId, name, site));
   }
 }
+
+function renderLoginRow(siteId, name, site) {
+  const status = site?.auth_status || 'unknown';
+  const loggingIn = status === 'logging_in';
+  const terms = el('input', { type: 'checkbox' });
+  const login = el('button', { type: 'button', text: status === 'unknown' ? `登录${name}` : `重新登录${name}` });
+  login.disabled = !site?.terms_checked;
+  terms.onchange = () => { login.disabled = !terms.checked; };
+  async function authorize(suffix, payload, message, button) {
+    button.disabled = true;
+    try {
+      const out = await post(`/api/sites/${siteId}/auth${suffix}`, payload);
+      report(out, message);
+      if (out.ok && !suffix) startAuthPoll();
+      if (out.ok) await Promise.all([loadSites(), loadState()]);
+    } catch { toast(`暂时无法更新${name}登录状态`); }
+    finally { button.disabled = false; }
+  }
+  login.onclick = () => authorize('', { termsChecked: terms.checked }, `请在打开的${name}页面登录或扫码`, login);
+  const finish = el('button', { type: 'button', text: `确认已登录${name}`, class: 'ghost' });
+  finish.onclick = () => authorize('/finish', {}, `已保存${name}登录态`, finish);
+  const cancel = el('button', { type: 'button', text: `取消${name}登录`, class: 'ghost' });
+  cancel.onclick = () => authorize('/cancel', {}, '已取消本次登录', cancel);
+  return el('div', { class: `row site-row${siteId === 'taobao' ? ' attention' : ''}`, id: `site-row-${siteId}`, tabindex: '-1' }, [
+    el('strong', { text: name }),
+    tag(AUTH_LABEL[status] || status, status === 'valid' ? 'ok' : ''),
+    !site?.terms_checked ? el('label', { class: 'check' }, [terms, ` 已核验${name}条款`]) : null,
+    ...(loggingIn ? [finish, cancel] : [login]),
+  ]);
+}
+
 
 /** 过期提醒：跨 tab 常驻，点按钮直接回配置页并聚焦需授权的站点行。 */
 function renderAuthAlert() {
   const names = new Map();
   for (const [id, st] of Object.entries(authStatesCache)) {
-    if (st && (st.status === 'expired' || st.status === 'captcha_blocked')) names.set(id, st.site_id || id);
+    if (id === 'taobao' && (st?.status === 'expired' || st?.status === 'captcha_blocked')) names.set(id, '淘宝');
   }
   const last = runsCache[runsCache.length - 1];
   for (const s of last?.sites || []) {
-    if (s.status === 'auth_expired' || s.status === 'auth_required') names.set(s.site_id, s.name || s.site_id);
+    if (s.site_id === 'taobao' && authStatesCache.taobao?.status !== 'valid' &&
+      (s.status === 'auth_expired' || s.status === 'auth_required')) names.set(s.site_id, '淘宝');
   }
   const box = $('auth-alert');
   if (!names.size) { box.classList.add('hidden'); return; }
@@ -482,11 +471,14 @@ function startAuthPoll() {
   let n = 0;
   authPollTimer = setInterval(async () => {
     n += 1;
+    const previous = authStatesCache;
     await loadState();
     const loggingIn = Object.values(authStatesCache).some((s) => s.status === 'logging_in');
     if (!loggingIn || n >= AUTH_POLL_MAX) {
       clearInterval(authPollTimer);
       authPollTimer = null;
+    }
+    if (Object.keys(domesticPlatforms).some((id) => previous[id]?.status !== authStatesCache[id]?.status) || !loggingIn) {
       await loadSites();
     }
   }, 2000); // 示例值，待确认
@@ -847,11 +839,21 @@ function renderRunOutcome(run, sampleCount) {
 
 async function loadProviderReports(source, selectedReport) {
   const list = document.querySelector(`[data-reports="${source}"]`);
+  const view = workspaceView;
+  const filter = Object.hasOwn(domesticPlatforms, view) || Object.hasOwn(crossBorderPlatforms, view) ? view : null;
+  const request = Symbol();
+  reportRequests.set(source, request);
+  const isCurrent = () => workspaceView === view && reportRequests.get(source) === request;
+  list.textContent = '正在读取调研记录…';
   try {
-    const result = await api(`/api/provider-research?provider=${encodeURIComponent(source)}`);
+    const params = new URLSearchParams({ provider: source });
+    if (filter) params.set('platform', filter);
+    const result = await api(`/api/provider-research?${params}`);
+    if (!isCurrent()) return;
     if (!result.ok) throw new Error();
     clearNode(list);
-    const reports = result.data || [];
+    const reports = (result.data || []).filter((report) =>
+      report.provider === source && (!filter || report.platform === filter));
     const selected = selectedReport || new URLSearchParams(location.search).get('report');
     if (!reports.length) list.textContent = '暂无外部调研记录。';
     for (const report of reports) {
@@ -862,6 +864,15 @@ async function loadProviderReports(source, selectedReport) {
         el('summary', { text: `${provider} · ${report.platform} / ${report.market} · ${report.query} · ${report.items.length} 条` }),
         el('p', { class: 'footnote', text: `来源：${report.tool} · ${retail ? '观察时间' : '统计时间窗'}：${report.window}` }),
       ]);
+      if (!retail) {
+        const withPrice = report.items.filter(({ price }) => price != null).length;
+        const withPage = report.items.filter(({ url }) => url).length;
+        block.append(
+          el('p', { class: 'footnote', text: `可核对原页 ${withPage}/${report.items.length} · 有原币报价 ${withPrice}/${report.items.length} · ${report.origin === 'direct_api' ? 'API 直查' : '宿主回传'}` }),
+          el('p', { class: 'footnote', text: `搜索覆盖：${report.coverage || '来源未说明'}。样本仅代表本次查询。` }),
+          el('p', { class: 'footnote', text: `待核对：${report.caveat || '来源未说明'}` }),
+        );
+      }
       const rows = el('div', { class: 'list' });
       function budgetGroup(item) {
         if (item.price == null || item.currency !== 'CNY') return 'unknown';
@@ -873,11 +884,32 @@ async function loadProviderReports(source, selectedReport) {
         if (!items.length) rows.append(el('p', { class: 'hint', text: '此分组暂无候选。' }));
         for (const item of items) {
           rows.append(el('div', { class: 'row' }, [
-          el('strong', { class: 'grow', text: item.title }),
+          el('div', { class: 'grow' }, [
+            el('strong', { text: item.title_zh || item.title }),
+            item.title_zh && item.title_zh !== item.title
+              ? el('div', { class: 'footnote', text: item.title }) : null,
+          ]),
           el('span', { class: 'footnote', text: item.price == null ? '价格未提供' : `${item.price} ${item.currency}${item.price_type ? `（${item.price_type}）` : ''}` }),
-          item.units_sold == null ? null : el('span', { class: 'footnote', text: `来源口径销量 ${item.units_sold}` }),
+          item.units_sold == null ? null : el('span', { class: 'footnote', text:
+            `${item.sales_basis || (retail ? '来源口径销量' : '销量参考值')} ${item.units_sold}${
+              [!retail && !item.sales_basis && '口径未知', item.sales_is_estimate === true && '估算']
+                .filter(Boolean).map((label) => `（${label}）`).join('')}` }),
           retail ? el('span', { class: 'footnote', text: item.spec || '规格待核对' }) : null,
-          item.url?.startsWith('https://') ? el('a', { href: item.url, target: '_blank', rel: 'noopener noreferrer', text: '打开原页核验' }) : el('span', { class: 'footnote', text: item.id }),
+          ...[item.source, item.observed_at, item.note].filter(Boolean).map((text) => el('span', { class: 'footnote', text })),
+          el('div', { class: 'inline-actions' }, [
+            item.source_url?.startsWith('https://') && item.source_url !== item.url
+              ? el('a', { href: item.source_url, target: '_blank', rel: 'noopener noreferrer',
+                text: report.provider === 'fastmoss' ? 'FastMoss 详情' : '数据源详情' }) : null,
+            item.url?.startsWith('https://')
+              ? el('a', { href: item.url, target: '_blank', rel: 'noopener noreferrer',
+                text: report.platform === 'tiktok_shop' ? 'TikTok 商品页' : '商品原页' })
+              : el('span', { class: 'footnote', text: item.id }),
+            report.platform === 'tiktok_shop' && (item.source_url || item.url)
+              ? el('button', { type: 'button', class: 'ghost', text: '复制核验链接', onclick: async () => {
+                try { await navigator.clipboard.writeText(item.source_url || item.url); toast('已复制，可粘贴到外部浏览器打开'); }
+                catch { toast('无法访问剪贴板，可右键复制链接地址'); }
+              } }) : null,
+          ]),
           ]));
         }
       }
@@ -901,7 +933,7 @@ async function loadProviderReports(source, selectedReport) {
       list.append(block);
     }
   } catch {
-    list.textContent = '暂时无法读取外部调研记录。';
+    if (isCurrent()) list.textContent = '暂时无法读取外部调研记录。';
   }
 }
 
@@ -914,11 +946,56 @@ function renderAssistantHost(config) {
     : 'WorkBuddy 可在宿主对话中使用。网页内生成建议请选择 Codex。';
 }
 
-async function loadRetailView() {
+const directMarkets = {
+  amazon: { US: '美国', GB: '英国', DE: '德国', JP: '日本' },
+  tiktok_shop: { US: '美国', GB: '英国', DE: '德国', JP: '日本', TH: '泰国', ID: '印度尼西亚', VN: '越南',
+    MY: '马来西亚', PH: '菲律宾', SG: '新加坡', MX: '墨西哥', BR: '巴西', ES: '西班牙', FR: '法国', IT: '意大利' },
+  ozon: { RU: '俄罗斯' },
+};
+function configureResearchForm(view) {
+  const form = $('platform-research-form');
+  if (form.dataset.platform === view) return;
+  form.dataset.platform = view;
+  form.elements.market.replaceChildren(...Object.entries(directMarkets[view])
+    .map(([value, text]) => el('option', { value, text })));
+  form.elements.query.placeholder = view === 'ozon' ? '例如：органайзер（收纳用品）' : '例如：desk organizer';
+  form.elements.query.value = '';
+  form.querySelector('button[type=submit]').disabled = view !== 'tiktok_shop';
+  $('platform-research-status').textContent = '';
+  $('research-host-status').textContent = view === 'tiktok_shop'
+    ? '正在检查本机 Codex 的 FastMoss 连接…'
+    : '当前没有 LinkFox 免密钥连接，已有报告仍可查看。';
+}
+
+async function loadFastMossConnection() {
+  let message;
+  try {
+    const result = await api('/api/assistant-host/fastmoss');
+    if (!result.ok) throw new Error();
+    message = {
+      registered: '本机 Codex 已登记 FastMoss。查询时使用现有 OAuth 授权。',
+      missing: '本机 Codex 尚未登记 FastMoss。请按 OAuth 授权说明配置。',
+      unavailable: '暂时无法检查本机 Codex，请确认 Codex CLI 可用。',
+    }[result.data.state];
+  } catch {
+    message = '暂时无法检查本机 Codex 连接。';
+  }
+  $('fastmoss-connection').textContent = message;
+  if (workspaceView === 'tiktok_shop') $('research-host-status').textContent = message;
+}
+
+async function loadRetailView(showTaobaoSearch) {
+  if (!showTaobaoSearch) {
+    await loadProviderReports('retail_csv');
+    return;
+  }
   await Promise.all([loadProviderReports('taobao_alliance'), loadProviderReports('retail_csv')]);
+}
+
+async function loadConnectionStatus() {
   try {
     $('retail-api-state').textContent = (await api('/api/retail/status')).data.configured
-      ? '已配置接口，查询后会生成独立候选报告。' : '接口未配置。可以先导入下方的 CSV。';
+      ? '已检测到接口配置。' : '尚未配置接口。';
   } catch { $('retail-api-state').textContent = '暂时无法检查接口状态。'; }
 }
 
@@ -955,34 +1032,94 @@ function bind() {
       event.preventDefault();
       const form = event.currentTarget;
       const fields = new FormData(form);
+      const view = workspaceView;
       const feedback = $('retail-feedback');
       const submit = form.querySelector('button');
       submit.disabled = true;
-      feedback.textContent = kind === 'import' ? '正在导入…' : '正在查询…';
+      if (kind === 'import') resetWorkbookPreview();
+      const preview = kind === 'import' ? {} : null;
+      if (preview) workbookPreview = preview;
+      feedback.textContent = kind === 'import' ? '正在读取 Excel…' : '正在查询…';
       try {
         const budget = fields.get('budget') ? Number(fields.get('budget')) : null;
         let payload;
         if (kind === 'import') {
           const file = fields.get('file');
-          if (file.size > 100_000) throw new Error('请选择 100 KB 以内的 CSV 文件');
-          payload = { csv: await file.text(), budget, platform: fields.get('platform'),
-            source: fields.get('source'), observedAt: fields.get('observedAt') };
+          if (file.size > 250_000) throw new Error('请选择 250 KB 以内的 .xlsx 文件');
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          let binary = '';
+          for (const byte of bytes) binary += String.fromCharCode(byte);
+          payload = { workbook: btoa(binary), platform: Object.hasOwn(domesticPlatforms, view) ? view : fields.get('platform') };
         } else {
           payload = { queries: fields.get('queries').split(/\r?\n/), budget };
         }
-        const r = await post(`/api/retail/${kind}`, payload);
+        const r = await post(kind === 'import' ? '/api/retail/workbook' : '/api/retail/search', payload);
+        if (workspaceView !== view || (preview && workbookPreview !== preview)) return;
         if (!r.ok) { feedback.textContent = [r.message, r.hint].filter(Boolean).join('。'); return; }
         if (kind === 'import') {
-          feedback.textContent = `已导入 ${r.data.items.length} 条候选。`;
-          await loadProviderReports('retail_csv', r.data.id);
+          const { items, errors } = r.data;
+          feedback.textContent = `有效 ${items.length} 行，错误 ${errors.length} 行。`;
+          $('retail-preview').hidden = false;
+          for (const { row, problems } of errors) {
+            $('retail-preview-errors').append(el('li', { text: `第 ${row} 行：${problems.join('；')}` }));
+          }
+          $('retail-confirm').hidden = !items.length;
+          $('retail-confirm').textContent = `确认导入 ${items.length} 行`;
+          preview.payload = payload;
         } else {
           feedback.textContent = r.data.map((row) => `${row.query}：${row.report ? row.report.items.length + ' 条' : row.message || '没有返回候选'}`).join(' · ');
           await loadProviderReports('taobao_alliance', r.data.find((row) => row.report)?.report.id);
         }
-      } catch (error) { feedback.textContent = error.message || '操作未完成'; }
+      } catch (error) {
+        if (workspaceView === view && (!preview || workbookPreview === preview)) {
+          feedback.textContent = error.message || '操作未完成';
+        }
+      }
       finally { submit.disabled = false; }
     });
   }
+  $('retail-import-form').addEventListener('change', resetWorkbookPreview);
+  $('retail-confirm').addEventListener('click', async (event) => {
+    const preview = workbookPreview;
+    if (!preview?.payload) return;
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const result = await post('/api/retail/workbook', { ...preview.payload, confirm: true });
+      if (workbookPreview !== preview) return;
+      if (!result.ok) throw new Error(result.message);
+      $('retail-import-form').reset();
+      resetWorkbookPreview();
+      $('retail-feedback').textContent = `已导入 ${result.data.items.length} 行。`;
+      await loadProviderReports('retail_csv', result.data.id);
+    } catch (error) {
+      if (workbookPreview === preview) $('retail-feedback').textContent = error.message || '导入未完成';
+    } finally { button.disabled = false; }
+  });
+  $('check-fastmoss-connection').addEventListener('click', loadFastMossConnection);
+  $('platform-research-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const fields = new FormData(form);
+    const platform = form.dataset.platform;
+    if (platform !== 'tiktok_shop') return;
+    const status = $('platform-research-status');
+    const submit = form.querySelector('button[type=submit]');
+    submit.disabled = true;
+    status.textContent = '正在后台查询 FastMoss，可能需要几分钟…';
+    try {
+      const result = await post('/api/host-research/search', {
+        platform, market: fields.get('market'), query: fields.get('query'), limit: Number(fields.get('limit')),
+      });
+      if (workspaceView !== platform) return;
+      if (!result.ok) throw new Error([result.message, result.hint].filter(Boolean).join('。'));
+      if (!result.data) { status.textContent = '本次没有匹配商品。'; return; }
+      status.textContent = `本轮找到并保存了 ${result.data.items.length} 条商品。`;
+      await loadProviderReports(result.data.provider, result.data.id);
+    } catch (error) { if (workspaceView === platform) status.textContent = error.message || '查询未完成'; }
+    finally { submit.disabled = form.dataset.platform !== 'tiktok_shop'; }
+  });
+
   $('tab-config').addEventListener('click', () => switchTab('config'));
   $('tab-workbench').addEventListener('click', () => switchTab('workbench'));
   $('scope-latest').addEventListener('click', () => setScope('latest'));
@@ -1000,23 +1137,6 @@ function bind() {
       report(r);
     });
   }
-
-  $('site-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const f = new FormData(e.target);
-    const site = {
-      site_id: String(f.get('site_id') || '').trim(),
-      name: String(f.get('name') || '').trim(),
-      host: String(f.get('host') || '').trim(),
-      account_label: String(f.get('account_label') || '').trim(),
-      login_url: String(f.get('login_url') || '').trim(),
-      terms_checked: f.get('terms_checked') === 'on',
-    };
-    const r = await post('/api/sites', { site });
-    report(r, '已新增，默认停用；勾选已核验条款后启用，再点「登录」授权');
-    e.target.reset();
-    await loadSites();
-  });
 
   $('auth-alert-go').addEventListener('click', async () => {
     switchTab('config');
@@ -1120,7 +1240,9 @@ async function init() {
     if (!result.ok) throw new Error();
     renderAssistantHost(result.data);
     $('assistant-host').disabled = false;
-  }).catch(() => { $('assistant-host-status').textContent = '暂时无法读取 AI 配置。'; });
+  }).catch(() => {
+    $('assistant-host-status').textContent = '暂时无法读取 AI 配置。';
+  });
   await post('/api/session/reset', {}); // 页面 load 复位临时排序，不依赖会话存储
   const params = new URLSearchParams(location.search);
   restoreWorkspace();

@@ -42,6 +42,9 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
           if (!['fastmoss', 'linkfox'].includes(body?.provider)) return reply(res, { ok: false, message: '国内数据请使用零售查询或表格导入接口' }, 400);
           return reply(res, await runtime.submit({ type: 'PROVIDER_RESEARCH_SAVE', report: providerReportInput(body) }));
         }
+        if (req.method === 'PATCH' && p === '/api/agent-bridge/provider-research') {
+          return reply(res, await runtime.submit({ type: 'PROVIDER_RESEARCH_DISPLAY', reportId: body.reportId, items: body.items }));
+        }
         if (req.method === 'POST' && p === '/api/agent-bridge/retail-search') return reply(res, await runtime.retailSearch(body));
         if (req.method === 'GET' && p === '/api/agent-bridge/next') return reply(res, await runtime.agentNext());
         if (req.method === 'GET' && p === '/api/agent-bridge/readiness') return reply(res, await runtime.assistantReadiness());
@@ -80,6 +83,7 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       }
       if (req.method === 'GET' && p === '/api/state') return reply(res, await runtime.state());
       if (req.method === 'GET' && p === '/api/assistant-host') return reply(res, await runtime.assistantHost());
+      if (req.method === 'GET' && p === '/api/assistant-host/fastmoss') return reply(res, await runtime.fastMossStatus());
       if (p === '/api/assistant-guide') {
         if (req.method === 'POST') return reply(res, runtime.startAssistantJob(body));
         if (req.method === 'GET') return reply(res, runtime.assistantJob(u.searchParams.get('job')));
@@ -90,9 +94,18 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       if (req.method === 'POST' && p === '/api/assistant-host/workbuddy-link') {
         return reply(res, await runtime.workBuddyHandoff(body.prompt));
       }
-      if (req.method === 'GET' && p === '/api/provider-research') return reply(res, await runtime.providerReports(u.searchParams.get('provider')));
+      if (req.method === 'GET' && p === '/api/provider-research') {
+        return reply(res, await runtime.providerReports(u.searchParams.get('provider'), u.searchParams.get('platform'), u.searchParams.get('request')));
+      }
+      if (p === '/api/direct-research/connection') {
+        if (req.method === 'GET') return reply(res, runtime.directResearchStatus());
+        if (req.method === 'POST') return reply(res, runtime.configureDirectResearch(body));
+      }
+      if (req.method === 'POST' && p === '/api/direct-research/search') return reply(res, await runtime.directResearchSearch(body));
+      if (req.method === 'POST' && p === '/api/host-research/search') return reply(res, await runtime.hostResearchSearch(body));
       if (req.method === 'GET' && p === '/api/retail/status') return reply(res, runtime.retailStatus());
       if (req.method === 'POST' && p === '/api/retail/import') return reply(res, await runtime.retailImport(body));
+      if (req.method === 'POST' && p === '/api/retail/workbook') return reply(res, await runtime.retailWorkbook(body));
       if (req.method === 'POST' && p === '/api/retail/search') return reply(res, await runtime.retailSearch(body));
       if (guidedSession) {
         const sessionId = decodeURIComponent(guidedSession[1]);
@@ -149,7 +162,7 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       if (req.method === 'POST' && p === '/api/workbench-capture') return reply(res, await runtime.submit({ expectedPlanId: body.expectedPlanId, type: 'WORKBENCH_CAPTURE' }));
       if (req.method === 'POST' && p === '/api/capture/stop') return reply(res, runtime.stopCapture());
 
-      if (req.method === 'POST' && p === '/api/command' && !['ASSISTANT_CAPTURE', 'GUIDED_PLAN_STAGE', 'PROVIDER_RESEARCH_SAVE'].includes(body.type)) return reply(res, await runtime.submit(body));
+      if (req.method === 'POST' && p === '/api/command' && !['ASSISTANT_CAPTURE', 'GUIDED_PLAN_STAGE', 'PROVIDER_RESEARCH_SAVE', 'PROVIDER_RESEARCH_DISPLAY'].includes(body.type)) return reply(res, await runtime.submit(body));
       if (req.method === 'POST' && p === '/api/sites') return reply(res, await runtime.submit({ ...body, type: 'SITE_ADD' }));
       if (siteMatch && req.method === 'PATCH') {
         return reply(res, await runtime.submit({ ...body, siteId: decodeURIComponent(siteMatch[1]), type: 'SITE_UPDATE' }));

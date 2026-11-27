@@ -27,10 +27,18 @@
     <nav class="workspace-nav" aria-label="专业工作台导航">
       <a href="#tasks" data-workspace-link="tasks" aria-current="page">选品任务</a>
       <a href="#results" data-workspace-link="results">商品结果</a>
-      <span class="workspace-nav-label">数据源</span>
-      <a href="#retail-research" data-workspace-link="retail-research">国内零售</a>
-      <a href="#fastmoss-research" data-workspace-link="fastmoss-research">FastMoss 趋势</a>
-      <a href="#linkfox-research" data-workspace-link="linkfox-research">LinkFox 选品与货源</a>
+      <span class="workspace-nav-label">跨境</span>
+      <a href="#amazon" data-workspace-link="amazon">亚马逊</a>
+      <a href="#tiktok_shop" data-workspace-link="tiktok_shop">TikTok Shop</a>
+      <a href="#ozon" data-workspace-link="ozon">Ozon</a>
+      <span class="workspace-nav-label">国内</span>
+      <a href="#taobao" data-workspace-link="taobao">淘宝</a>
+      <a href="#pinduoduo" data-workspace-link="pinduoduo">拼多多</a>
+      <a href="#douyin" data-workspace-link="douyin">抖音</a>
+      <a href="#xiaohongshu" data-workspace-link="xiaohongshu">小红书</a>
+      <span class="workspace-nav-label">其他</span>
+      <a href="#retail-research" data-workspace-link="retail-research">国内导入记录</a>
+      <a href="#linkfox-research" data-workspace-link="linkfox-research">全部 LinkFox 报告</a>
       <a href="#config" data-workspace-link="config">基础配置</a>
     </nav>
     <div class="workspace-content">
@@ -44,22 +52,30 @@
     </div>
     <section id="panel-config" class="panel" role="tabpanel" aria-labelledby="tab-config" hidden>
       <div id="config" class="card">
-        <h2>采集网站与登录授权</h2>
-        <p class="hint">这里<strong>不录入、也不保存任何密码</strong>。点「登录」会打开一个浏览器窗口，由你本人在里面输入账号密码或扫码；登录后系统把 cookies（登录态）存到本机，采集时免登录。新增站点默认停用；勾选「已核验条款」后才能启用。</p>
-        <form id="site-form" class="form-row">
-          <label>站点标识<input name="site_id" placeholder="taobao" required></label>
-          <label>名称<input name="name" placeholder="淘宝"></label>
-          <label>域名<input name="host" placeholder="taobao.com" required></label>
-          <label>账户标识<input name="account_label" placeholder="本人账号，可辨认即可"></label>
-          <label>登录页地址（可留空）<input name="login_url" placeholder="留空则打开站点首页，自己点登录"></label>
-          <label class="check"><input name="terms_checked" type="checkbox"> 已核验条款</label>
-          <button type="submit">新增站点</button>
-        </form>
+        <h2>国内平台登录</h2>
+        <p class="hint">在打开的平台页面登录或扫码。各平台的登录态分别保存在本机。</p>
         <div id="site-list" class="list"></div>
         <div class="inline-actions">
           <span class="footnote">登录态只存本机 playwright/.auth/，不入库、不上传；登录过期时工作台会提示回到这里重新授权。</span>
         </div>
       </div>
+
+      <section id="connections" class="card">
+        <h2>第三方连接</h2>
+        <p class="hint">查商品时沿用本机 Codex 的连接，查询可能消耗服务商额度。</p>
+        <h3>LinkFox</h3>
+        <p class="hint">亚马逊和 Ozon 暂无可用的免密钥连接。<a href="https://wiki.linkfox.com/integrations/codex" target="_blank" rel="noopener noreferrer">LinkFox 接入说明</a></p>
+        <h3>FastMoss</h3>
+        <p class="hint">查 TikTok Shop 的热销商品和趋势。</p>
+        <p id="fastmoss-connection" role="status"></p>
+        <div class="inline-actions">
+          <button id="check-fastmoss-connection" class="ghost" type="button">检查 FastMoss 连接</button>
+          <a href="https://developers.fastmoss.com/zh/docs/mcp/setup.html" target="_blank" rel="noopener noreferrer">OAuth 授权说明</a>
+        </div>
+        <h3>淘宝联盟</h3>
+        <p id="retail-api-state" role="status"></p>
+        <p class="hint">在服务进程中设置 AUTO_PICK_TBK_APP_KEY、AUTO_PICK_TBK_APP_SECRET、AUTO_PICK_TBK_SESSION、AUTO_PICK_TBK_ADZONE_ID 后重启选品台。</p>
+      </section>
 
       <div id="analysis-settings" class="card">
         <h2>选品分析方式</h2>
@@ -103,6 +119,7 @@
           <button id="btn-capture" disabled>开始采集</button>
           <button id="btn-edit-plan" type="button" class="ghost">编辑计划</button>
           <button id="btn-stop" class="ghost" disabled>停止</button>
+          <a href="#config" data-workspace-link="config">淘宝登录设置</a>
           <a id="task-results-link" href="#results" class="host-launch" hidden>查看本轮结果</a>
         </div>
         <div id="task-progress" class="list"></div>
@@ -185,37 +202,54 @@
       </div>
 
       <section id="retail-research" class="card" data-workspace-view="retail-research" hidden>
-        <h2>查询或导入国内商品</h2>
+        <h2>导入平台候选</h2>
+        <div id="retail-search">
         <h3>淘宝联盟查询</h3>
-        <p id="retail-api-state" class="hint"></p>
+        <p><a href="#config" data-workspace-link="config">在基础配置管理淘宝联盟连接</a></p>
         <form id="retail-search-form" class="professional-plan-form">
           <label>搜索词（每行一个，最多三个）<textarea name="queries" rows="3" maxlength="245" required placeholder="A5 笔记本&#10;中性笔套装"></textarea></label>
           <label>预算上限（元）<input name="budget" type="number" min=".01" step=".01" placeholder="20"></label>
           <div class="inline-actions"><button>查询国内商品</button></div>
         </form>
-        <h3>导入已授权导出的 CSV</h3>
-        <p class="hint">先另存为 UTF-8 CSV。表头：title,price,currency,price_type,spec,url,id。至少提供 title 和 url 或 id，缺价留空。</p>
+        </div>
+        <h3>Excel 导入</h3>
+        <p><a href="/retail-template.xlsx" download="选品导入模板.xlsx">下载 Excel 模板</a></p>
+        <p class="hint">填写标题以及链接或 ID。价格可留空，长 ID 请使用文本格式。每次最多上传 50 行。</p>
         <form id="retail-import-form" class="professional-plan-form">
-          <label>CSV 文件<input name="file" type="file" accept=".csv,text/csv" required></label>
-          <label>数据来源<input name="source" maxlength="120" required placeholder="例如：商家授权导出"></label>
-          <label>站点<select name="platform"><option value="taobao">淘宝</option><option value="tmall">天猫</option><option value="jd">京东</option><option value="pinduoduo">拼多多</option><option value="douyin">抖音</option><option value="other_cn">其他国内渠道</option></select></label>
-          <label>观察日期<input name="observedAt" type="date" required></label>
-          <label>预算上限（元）<input name="budget" type="number" min=".01" step=".01" placeholder="20"></label>
-          <div class="inline-actions"><button>导入候选</button></div>
+          <label>Excel 文件<input name="file" type="file" accept=".xlsx" required></label>
+          <label id="retail-platform-field">站点<select name="platform"><option value="taobao">淘宝</option><option value="tmall">天猫</option><option value="jd">京东</option><option value="pinduoduo">拼多多</option><option value="douyin">抖音</option><option value="xiaohongshu">小红书</option><option value="other_cn">其他国内渠道</option></select></label>
+          <div class="inline-actions"><button type="submit">预览 Excel</button></div>
         </form>
+        <div id="retail-preview" hidden>
+          <ul id="retail-preview-errors"></ul>
+          <button id="retail-confirm" type="button">确认导入</button>
+        </div>
         <p id="retail-feedback" role="status"></p>
         <div class="list" data-reports="taobao_alliance"></div>
         <div class="list" data-reports="retail_csv"></div>
       </section>
+      <section id="platform-research" class="card" data-workspace-view="platform-research" hidden>
+        <h2>查商品</h2>
+        <form id="platform-research-form" class="professional-plan-form">
+          <label>站点<select name="market" required></select></label>
+          <label>关键词<input name="query" required maxlength="80" placeholder="例如：桌面收纳"></label>
+          <label>最多查看<select name="limit"><option value="10">10 个商品</option><option value="20">20 个商品</option></select></label>
+          <div class="inline-actions">
+            <button type="submit">查商品</button>
+            <a href="#config" data-workspace-link="config">配置数据连接</a>
+          </div>
+          <p id="platform-research-status" class="hint" role="status"></p>
+        </form>
+        <p id="research-host-status" class="hint" role="status"></p>
+      </section>
       <section id="fastmoss-research" class="card" data-workspace-view="fastmoss-research" hidden>
         <h2>TikTok Shop 趋势报告</h2>
-        <p class="hint">在已授权的 Codex 或 WorkBuddy 中调用 FastMoss，回传后在这里查看对应市场和时间窗的结果。</p>
         <div class="list" data-reports="fastmoss"></div>
         <button class="ghost" type="button" data-refresh-reports="fastmoss">刷新 FastMoss 记录</button>
       </section>
       <section id="linkfox-research" class="card" data-workspace-view="linkfox-research" hidden>
-        <h2>跨境选品与 1688 货源报告</h2>
-        <p class="hint">使用宿主中已授权的 LinkFox 选品或货源能力，结果按来源平台和币种展示。</p>
+        <h2 id="linkfox-report-title">LinkFox 选品报告</h2>
+        <p class="hint">结果按平台和原币种展示，保留已有的调研报告。</p>
         <div class="list" data-reports="linkfox"></div>
         <button class="ghost" type="button" data-refresh-reports="linkfox">刷新 LinkFox 记录</button>
       </section>
