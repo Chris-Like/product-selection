@@ -369,6 +369,12 @@ button.product-link:hover:not(:disabled) { background: transparent; color: #003e
 .host-launch:hover { background: #003eb3; }
 .assistant-handoff .hint { margin-top: 8px; }
 .assistant-nav a { text-decoration: none; }
+.profile-nav { margin-inline-start: auto; }
+.profile-nav[aria-current='page'] { color: var(--accent-strong); border-bottom-color: var(--accent); font-weight: 600; }
+.profile-survey { margin-bottom: 16px; }
+.profile-survey-group { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 0 0 12px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; }
+.profile-survey-group legend { padding: 0 4px; font-weight: 600; }
+.profile-survey-group label { display: inline-flex; align-items: center; gap: 4px; }
 .workbench-tabs { display: flex; gap: 4px; }
 .assistant-guide #guide-message:empty { display: none; }
 .assistant-guide #guide-message:not(:empty) { margin: 12px 0 0; padding: 10px 12px; background: var(--accent-bg); border: 1px solid var(--accent-border); border-radius: 6px; }

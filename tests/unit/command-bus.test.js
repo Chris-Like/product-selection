@@ -25,10 +25,11 @@ test('同一 commandId 重放不重复写（幂等）', async () => {
     handlers: { PING: async (c) => { calls += 1; return ok({ id: c.commandId, calls }); } },
   });
   const cmd = { type: 'PING', commandId: 'cmd_1' };
-  const a = await bus.execute(cmd);
-  const b = await bus.execute(cmd);
+  const [a, b] = await Promise.all([bus.execute(cmd), bus.execute(cmd)]);
+  const c = await bus.execute(cmd);
   assert.equal(calls, 1);
   assert.deepEqual(a, b);
+  assert.deepEqual(a, c);
   assert.equal(commands._pending.size, 0);
 });
 

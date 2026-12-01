@@ -1,5 +1,5 @@
 /**
- * TC-N 可执行验收（M1，21 条）。
+ * TC-N 可执行验收，包含 M1 和 V1.8 关键路径。
  *
  * 原则：
  * - 真实调用 app/server/task.js 的 submit() 单一入口与仓储，不 mock 业务逻辑。
@@ -285,6 +285,91 @@ await safe('TC-N22', '对话确认与执行绑定，专业草案不改变生效�
     first.data.run.sites.length === 2 && first.data.run.stored === 0 &&
     active.source === 'assistant' && active.plan.plan_id === stillActive.plan.plan_id && !stale.ok;
   return { pass, evidence: '停用与未授权提示明确，受阻时保留草案且不建空轮次，重复提交读取同一轮，专业草案保留当前生效计划' };
+});
+
+const interview = () => rt.agentStart({ taskType: 'direction_validation', targetSiteRequired: true });
+const ask = (session, field = 'direction_text') => rt.agentGuidance({
+  sessionId: session.session_id, expectedVersion: session.version,
+  guidance: { type: 'question', field, question: '想核对什么方向？' },
+});
+
+await safe('TC-N60', '第三问后自动出草案，跳过不采集', async () => {
+  const baseline = (await rt.runs()).data.length;
+  let session = (await interview()).data.session;
+  for (let n = 0; n < 3; n++) {
+    const asked = (await ask(session, n ? `field_${n}` : 'direction_text')).data.session;
+    session = (await rt.agentAnswer({ sessionId: session.session_id, expectedVersion: asked.version, answer: '理线夹' })).data.session;
+  }
+  const fourth = await ask(session);
+  const other = (await interview()).data.session;
+  const asked = (await ask(other)).data.session;
+  const skipped = (await rt.agentAnswer({ sessionId: other.session_id, expectedVersion: asked.version, skip: true })).data;
+  return { pass: !fourth.ok && session.state === 'plan_draft' && session.turn === 3 && skipped.session.state === 'plan_draft' &&
+    skipped.draft.unknown.includes('目标站点待核对') && (await rt.runs()).data.length === baseline,
+  evidence: '宿主命令进入真实串行写入口，第四问被拒，跳过不启动采集。' };
+});
+
+await safe('TC-N61', '未明站点与不匹配站点均不可确认', async () => {
+  const opened = (await interview()).data.session;
+  const asked = (await ask(opened)).data.session;
+  let session = (await rt.agentAnswer({ sessionId: opened.session_id, expectedVersion: asked.version, skip: true })).data.session;
+  const confirm = () => rt.submit({ type: 'PLAN_CONFIRM', sessionId: session.session_id, expectedVersion: session.version });
+  const before = await confirm();
+  const scope = (targetSite) => rt.submit({ type: 'INTERVIEW_SCOPE_UPDATE', sessionId: session.session_id,
+    expectedVersion: session.version, targetSite, queries: ['理线夹'] });
+  session = (await scope('tiktok_shop')).data.session;
+  const wrong = await confirm();
+  session = (await scope('taobao')).data.session;
+  const confirmed = await confirm();
+  const optional = (await rt.agentStart({ taskType: 'direction_validation', targetSite: 'tiktok_shop' })).data.session;
+  const optionalDraft = (await rt.agentGuidance({ sessionId: optional.session_id, expectedVersion: optional.version,
+    guidance: { type: 'plan_draft', queries: ['理线夹'] } })).data.session;
+  const optionalBlocked = await rt.submit({ type: 'PLAN_CONFIRM', sessionId: optional.session_id, expectedVersion: optionalDraft.version });
+  return { pass: !before.ok && !wrong.ok && !optionalBlocked.ok && confirmed.ok &&
+    confirmed.data.plan.units.every((unit) => unit.site_id === 'taobao'),
+  evidence: '缺站点和海外目标走淘宝都被拒绝，补齐匹配站点后可确认。' };
+});
+
+await safe('TC-N62', '反例来源绑定、跨轮拒绝及并发版本保护', async () => {
+  const batchId = 'fixture-counterexample';
+  const falsifier = { id: 'fixture-falsifier', text: '同规格已有大量更低价款' };
+  await repos.AnalysisRepository.set(`plan:${batchId}`, { plan_id: 'fixture-plan', falsifier });
+  await repos.SnapshotRepository.append({ snapshot_id: 'fixture-observation', batch_id: batchId, record_status: 'stored', title: '同规格样品' });
+  const command = { type: 'COUNTEREXAMPLE_SAVE', batchId, expectedVersion: 0, falsifierId: falsifier.id,
+    status: 'supported', explanation: '结构有效，证据强度待人工核对' };
+  const foreign = await rt.submit({ ...command, observationIds: ['other-batch'] });
+  const [a, b] = await Promise.all([
+    rt.submit({ ...command, observationIds: ['fixture-observation'] }),
+    rt.submit({ ...command, status: 'insufficient' }),
+  ]);
+  const saved = await rt.submit({ ...command, expectedVersion: 1, status: 'insufficient' });
+  return { pass: !foreign.ok && a.ok && b.code === 'STALE_WRITE' && saved.ok && saved.data.assessment.version === 2 &&
+    saved.data.observations.length === 1,
+  evidence: '跨轮引用和过期写入被拒，证据不足允许保存，原始观察仍保留。' };
+});
+
+let checklistRecord;
+await safe('TC-N63', '淘宝报告只作参考，重复提交只落一条清单', async () => {
+  const report = await rt.submit({ type: 'PROVIDER_RESEARCH_SAVE', report: {
+    provider: 'retail_csv', platform: 'taobao', market: 'CN', query: '理线夹', tool: '测试导入',
+    window: '测试窗口', items: [{ id: 'fixture-cable', title: '理线夹' }],
+  } });
+  const input = { type: 'DECISION_CHECKLIST_SAVE', commandId: 'fixture-decision-save', reportId: report.data.id,
+    expectedVersion: 0, title: '薄桌板理线夹', platform: 'tiktok_shop', market: 'US' };
+  const [a, b] = await Promise.all([rt.submit(input), rt.submit(input)]);
+  checklistRecord = a.data;
+  return { pass: a.ok && b.ok && a.data.id === b.data.id && a.data.report.scope === 'reference' &&
+    a.data.demand === 'pending' && (await rt.decisionChecklists()).data.length === 1,
+  evidence: '海外需求仍待验证，同一命令同时提交只创建一条记录。' };
+});
+
+await safe('TC-N64', '缺费用只记录，丢弃未支持的利润字段', async () => {
+  const saved = await rt.submit({ type: 'DECISION_CHECKLIST_SAVE', id: checklistRecord.id,
+    expectedVersion: checklistRecord.version, title: checklistRecord.title, platform: checklistRecord.platform,
+    market: checklistRecord.market, fields: { quote: '10 CNY/件', profit: '20', total_cost: '30' } });
+  return { pass: saved.ok && saved.data.fields.quote === '10 CNY/件' && saved.data.fields.platform_fee === '' &&
+    !Object.hasOwn(saved.data.fields, 'profit') && !Object.hasOwn(saved.data.fields, 'total_cost'),
+  evidence: '保存报价，缺少的平台费用保持空值，利润和成本合计字段未入库。' };
 });
 
 /* ---------- 汇总 ---------- */

@@ -48,6 +48,10 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
         if (req.method === 'POST' && p === '/api/agent-bridge/retail-search') return reply(res, await runtime.retailSearch(body));
         if (req.method === 'GET' && p === '/api/agent-bridge/next') return reply(res, await runtime.agentNext());
         if (req.method === 'GET' && p === '/api/agent-bridge/readiness') return reply(res, await runtime.assistantReadiness());
+        if (p === '/api/agent-bridge/counterexample') {
+          if (req.method === 'GET') return reply(res, await runtime.counterexample(u.searchParams.get('batchId')));
+          if (req.method === 'POST') return reply(res, await runtime.submit({ ...body, type: 'COUNTEREXAMPLE_SAVE' }));
+        }
         if (agentSession && req.method === 'GET') {
           const id = decodeURIComponent(agentSession[1]);
           const guided = await runtime.guidedStatus(id);
@@ -62,6 +66,7 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
             return reply(res, await runtime.submit({ sessionId, expectedVersion, type: 'ASSISTANT_CAPTURE' }));
           }
           if (body.action === 'answer') return reply(res, await runtime.agentAnswer({ ...body, sessionId }));
+          if (body.action === 'scope') return reply(res, await runtime.submit({ ...body, sessionId, type: 'INTERVIEW_SCOPE_UPDATE' }));
           if (body.action === 'guidance') {
             if (body.guidance?.type === 'guided_plan') {
               return reply(res, await runtime.submit({ ...body, sessionId, type: 'GUIDED_PLAN_STAGE' }));
@@ -83,6 +88,19 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       }
       if (req.method === 'GET' && p === '/api/state') return reply(res, await runtime.state());
       if (req.method === 'GET' && p === '/api/assistant-host') return reply(res, await runtime.assistantHost());
+      if (req.method === 'GET' && p === '/api/assistant-history') return reply(res, await runtime.assistantHistory());
+      if (p === '/api/decision-checklists') {
+        if (req.method === 'GET') return reply(res, await runtime.decisionChecklists());
+        if (req.method === 'POST') return reply(res, await runtime.submit({ ...body, type: 'DECISION_CHECKLIST_SAVE' }));
+      }
+      if (p === '/api/counterexample') {
+        if (req.method === 'GET') return reply(res, await runtime.counterexample(u.searchParams.get('batchId')));
+        if (req.method === 'POST') return reply(res, await runtime.submit({ ...body, type: 'COUNTEREXAMPLE_SAVE' }));
+      }
+      if (p === '/api/selection-profile') {
+        if (req.method === 'GET') return reply(res, await runtime.selectionProfile());
+        if (req.method === 'POST') return reply(res, await runtime.submit({ ...body, type: 'SELECTION_PROFILE_UPDATE' }));
+      }
       if (req.method === 'GET' && p === '/api/assistant-host/fastmoss') return reply(res, await runtime.fastMossStatus());
       if (p === '/api/assistant-guide') {
         if (req.method === 'POST') return reply(res, runtime.startAssistantJob(body));
@@ -109,9 +127,25 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       if (req.method === 'POST' && p === '/api/retail/search') return reply(res, await runtime.retailSearch(body));
       if (guidedSession) {
         const sessionId = decodeURIComponent(guidedSession[1]);
-        if (req.method === 'GET') return reply(res, await runtime.guidedStatus(sessionId));
+        if (req.method === 'GET') {
+          const guided = await runtime.guidedStatus(sessionId);
+          if (guided.ok) return reply(res, guided);
+          const research = await runtime.researchSession(sessionId);
+          if (research.ok && (research.data.draft || research.data.question)) return reply(res, research);
+          return reply(res, guided);
+        }
+        if (req.method === 'POST' && body.action === 'scope') return reply(res, await runtime.submit({ ...body, sessionId, type: 'INTERVIEW_SCOPE_UPDATE' }));
+        if (req.method === 'POST' && body.action === 'confirm') {
+          return reply(res, await runtime.submit({ sessionId, expectedVersion: body.expectedVersion, type: 'PLAN_CONFIRM' }));
+        }
+        if (req.method === 'POST' && body.action === 'skip') {
+          const current = await runtime.researchSession(sessionId);
+          if (!current.ok) return reply(res, current);
+          const type = current.data.session.mode === 'agent_assisted' ? 'AGENT_RESEARCH_ANSWER' : 'GUIDANCE_ANSWER_SET';
+          return reply(res, await runtime.submit({ sessionId, expectedVersion: body.expectedVersion, skip: true, type }));
+        }
         if (req.method === 'POST' && body.action === 'capture') {
-          return reply(res, await runtime.submit({ sessionId, expectedVersion: Number(body.expectedVersion), guidedOnly: true, type: 'ASSISTANT_CAPTURE' }));
+          return reply(res, await runtime.submit({ sessionId, expectedVersion: Number(body.expectedVersion), type: 'ASSISTANT_CAPTURE' }));
         }
         if (req.method === 'POST' && ['preview', 'edit', 'requirements', 'refresh_local'].includes(body.action)) {
           return reply(res, await runtime.submit({ sessionId, expectedVersion: body.expectedVersion,
@@ -162,7 +196,8 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       if (req.method === 'POST' && p === '/api/workbench-capture') return reply(res, await runtime.submit({ expectedPlanId: body.expectedPlanId, type: 'WORKBENCH_CAPTURE' }));
       if (req.method === 'POST' && p === '/api/capture/stop') return reply(res, runtime.stopCapture());
 
-      if (req.method === 'POST' && p === '/api/command' && !['ASSISTANT_CAPTURE', 'GUIDED_PLAN_STAGE', 'PROVIDER_RESEARCH_SAVE', 'PROVIDER_RESEARCH_DISPLAY'].includes(body.type)) return reply(res, await runtime.submit(body));
+      if (req.method === 'POST' && p === '/api/command' && !['ASSISTANT_CAPTURE', 'GUIDED_PLAN_STAGE', 'PROVIDER_RESEARCH_SAVE', 'PROVIDER_RESEARCH_DISPLAY',
+        'AGENT_RESEARCH_START', 'AGENT_RESEARCH_GUIDANCE', 'AGENT_RESEARCH_ANSWER'].includes(body.type)) return reply(res, await runtime.submit(body));
       if (req.method === 'POST' && p === '/api/sites') return reply(res, await runtime.submit({ ...body, type: 'SITE_ADD' }));
       if (siteMatch && req.method === 'PATCH') {
         return reply(res, await runtime.submit({ ...body, siteId: decodeURIComponent(siteMatch[1]), type: 'SITE_UPDATE' }));

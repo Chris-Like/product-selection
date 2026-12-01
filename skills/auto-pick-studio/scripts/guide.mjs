@@ -67,14 +67,33 @@ try {
     await request('POST', '/api/agent-bridge/provider-research', report);
   }
   else if (command === 'readiness') await request('GET', '/api/agent-bridge/readiness');
+  else if (command === 'counterexample') {
+    if (!args[0]) throw new Error('请指定采集轮次');
+    await request('GET', `/api/agent-bridge/counterexample?batchId=${encodeURIComponent(args[0])}`);
+  } else if (command === 'save-counterexample') {
+    const record = JSON.parse(args[0] || '{}');
+    await request('POST', '/api/agent-bridge/counterexample', record);
+  }
   else if (command === 'session') await request('GET', `/api/agent-bridge/sessions/${encodeURIComponent(args[0] || '')}`);
-  else if (command === 'start') await request('POST', '/api/agent-bridge/sessions', { taskType: args[0] });
+  else if (command === 'start') {
+    const options = args[1] ? JSON.parse(args[1]) : {};
+    await request('POST', '/api/agent-bridge/sessions', {
+      taskType: args[0], selectionOverrides: options,
+      targetSiteRequired: options.targetSiteRequired === true, targetSite: options.targetSite,
+    });
+  }
   else if (command === 'question') {
     const [sessionId, version, field, question, why = '这一步用于明确下一轮检索与观察口径。'] = args;
     await request('POST', `/api/agent-bridge/sessions/${encodeURIComponent(sessionId)}`, { action: 'guidance', expectedVersion: Number(version), guidance: { type: 'question', field, question, why_now: why } });
   } else if (command === 'answer') {
     const [sessionId, version, ...answer] = args;
     await request('POST', `/api/agent-bridge/sessions/${encodeURIComponent(sessionId)}`, { action: 'answer', expectedVersion: Number(version), answer: answer.join(' ') });
+  } else if (command === 'skip' || command === 'scope') {
+    const [sessionId, version, targetSite, words = ''] = args;
+    await request('POST', `/api/agent-bridge/sessions/${encodeURIComponent(sessionId)}`, {
+      action: command === 'skip' ? 'answer' : 'scope', expectedVersion: Number(version),
+      ...(command === 'skip' ? { skip: true } : { targetSite, queries: words.split('|') }),
+    });
   } else if (command === 'draft' || command === 'stage') {
     const [sessionId, version, keyword, signal_watch = '', falsifier = '检查是否存在与该方向不相符的样本。', maxPrice, requirements] = args;
     const queries = (keyword || '').split('|').map((query) => query.trim()).filter(Boolean);
@@ -88,7 +107,7 @@ try {
     const [sessionId, version] = args;
     await request('POST', `/api/agent-bridge/sessions/${encodeURIComponent(sessionId)}`, { action: command, expectedVersion: Number(version), siteId: 'taobao' });
   } else {
-    throw new Error('用法：start | next | readiness | session | question | answer | stage | preview | draft | confirm | confirm-and-capture | import-research');
+    throw new Error('用法：start | next | readiness | session | question | answer | skip | scope | stage | preview | draft | confirm | confirm-and-capture | import-research | counterexample | save-counterexample');
   }
 } catch (e) {
   console.error(String(e.message || e));

@@ -15,6 +15,7 @@
         <button id="tab-workbench" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="panel-workbench">专业工作台 <span id="tab-badge" class="badge hidden"></span></button>
         <button id="tab-config" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-config">基础配置</button>
       </div>
+      <a class="tab profile-nav" href="#profile" data-workspace-link="profile">个人中心</a>
     </nav>
   </header>
 
@@ -27,6 +28,7 @@
     <nav class="workspace-nav" aria-label="专业工作台导航">
       <a href="#tasks" data-workspace-link="tasks" aria-current="page">选品任务</a>
       <a href="#results" data-workspace-link="results">商品结果</a>
+      <a href="#checklists" data-workspace-link="checklists">选品核对清单</a>
       <span class="workspace-nav-label">跨境</span>
       <a href="#amazon" data-workspace-link="amazon">亚马逊</a>
       <a href="#tiktok_shop" data-workspace-link="tiktok_shop">TikTok Shop</a>
@@ -106,6 +108,8 @@
     </section>
 
     <section id="panel-workbench" class="panel" role="tabpanel" aria-labelledby="tab-workbench">
+      <section id="selection-profile" class="card" data-workspace-view="profile" hidden></section>
+      <section id="decision-checklists" class="card" data-workspace-view="checklists" hidden></section>
       <section id="tasks" data-workspace-view="tasks">
       <section id="linked-task" class="card linked-task" aria-labelledby="linked-task-title" hidden>
         <h2 id="linked-task-title">助手选品任务</h2>

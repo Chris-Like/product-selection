@@ -11,30 +11,25 @@ export function createCommandBus({ commands, handlers, onChanged }) {
     if (!command || !command.commandId || !command.type) {
       return failure('STORAGE_FAILED');
     }
-    const cached = await commands.findDone(command.commandId);
-    if (cached.data) return cached.data; // 幂等：重放不重复写
-    await commands.pending(command);
-
-    const run = tail.then(() => {
+    const run = tail.then(async () => {
+      const cached = await commands.findDone(command.commandId);
+      if (cached.data) return cached.data;
+      await commands.pending(command);
       const handler = handlers[command.type];
-      return handler
-        ? handler(command)
-        : failure('STORAGE_FAILED', { field: `未知命令 ${command.type}` });
+      let result;
+      try {
+        result = handler ? await handler(command) : failure('STORAGE_FAILED', { field: `未知命令 ${command.type}` });
+      } catch (e) {
+        result = failure('STORAGE_FAILED');
+        result.debug = String(e && e.message ? e.message : e);
+      }
+      await commands.done(command.commandId, result);
+      await commands.removePending(command.commandId);
+      if (onChanged) onChanged({ type: 'STATE_CHANGED', result, commandType: command.type });
+      return result;
     });
     tail = run.catch(() => undefined);
-
-    let result;
-    try {
-      result = await run;
-    } catch (e) {
-      // 异常只在 worker 边界转成行内文案，不吞、不弹窗
-      result = failure('STORAGE_FAILED');
-      result.debug = String(e && e.message ? e.message : e);
-    }
-    await commands.done(command.commandId, result);
-    await commands.removePending(command.commandId);
-    if (onChanged) onChanged({ type: 'STATE_CHANGED', result, commandType: command.type });
-    return result;
+    return run;
   }
 
   /** worker 启动 / 重启时调用：扫描未完成命令并串行重放。 */

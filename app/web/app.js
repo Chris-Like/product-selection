@@ -4,6 +4,8 @@
  */
 import { el, renderCell, clearNode } from './lib/render.js';
 import { createResultChart } from './lib/result-chart.js';
+import { renderSelectionProfile } from './lib/selection-profile.js';
+import { renderChecklists, counterexampleEditor } from './lib/checklists.js';
 
 const $ = (id) => document.getElementById(id);
 let counterView = false;
@@ -37,7 +39,7 @@ let effectivePlanLoaded = false;
 let researchSession = null;
 const domesticPlatforms = { taobao: '淘宝', pinduoduo: '拼多多', douyin: '抖音', xiaohongshu: '小红书' };
 const crossBorderPlatforms = { amazon: '亚马逊', tiktok_shop: 'TikTok Shop', ozon: 'Ozon' };
-const workspaceTitles = { tasks: '选品任务', results: '商品结果', 'retail-research': '国内导入记录',
+const workspaceTitles = { tasks: '选品任务', results: '商品结果', profile: '个人中心', checklists: '选品核对清单', 'retail-research': '国内导入记录',
   'fastmoss-research': 'FastMoss 趋势', 'linkfox-research': '全部 LinkFox 报告', config: '基础配置',
   ...domesticPlatforms, ...crossBorderPlatforms };
 const reportRequests = new Map();
@@ -62,6 +64,12 @@ async function api(path, options = {}) {
   return r.json();
 }
 const post = (p, body = {}) => api(p, { method: 'POST', body });
+
+async function projectData(path, body) {
+  const result = body ? await post(path, body) : await api(path);
+  if (!result.ok) throw new Error(result.message);
+  return result.data;
+}
 
 let toastTimer;
 function toast(text) {
@@ -242,6 +250,7 @@ async function loadFacts(batchId) {
   const r = await api(`/api/facts?batchId=${encodeURIComponent(batchId)}`);
   if (request !== factsRequest) return;
   const facts = r.data;
+  box.append(counterexampleEditor(batchId, projectData, projectData));
   if (!facts?.raw_observation_count && !facts?.queries?.length) {
     showResultChart('', '', []);
     showProductChart([]);
@@ -349,6 +358,20 @@ function showWorkspace(view, updateUrl = true) {
     if (url.href !== location.href) history.pushState(null, '', url);
   }
   $('workspace-title').textContent = workspaceTitles[view];
+  if (view === 'checklists') {
+    const params = new URLSearchParams(location.search);
+    const seed = { title: params.get('direction') || '', platform: params.get('platform') || '',
+      market: params.get('market') || '', fields: { gap: params.get('gap') || '', next_action: params.get('next') || '' } };
+    void renderChecklists($('decision-checklists'), projectData, projectData, seed);
+  }
+  if (view === 'profile') {
+    const profileRequest = async (command) => {
+      const result = command ? await post('/api/selection-profile', command) : await api('/api/selection-profile');
+      if (!result.ok) throw new Error(result.message);
+      return result.data;
+    };
+    void renderSelectionProfile($('selection-profile'), profileRequest, profileRequest);
+  }
   $('panel-config').hidden = !isConfig;
   $('panel-workbench').hidden = isConfig;
   $('tab-config').classList.toggle('active', isConfig);

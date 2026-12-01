@@ -20,6 +20,8 @@ import { createTaobaoAlliance } from './taobao-alliance.js';
 import { retailCsvItems } from '../core/service/retail-csv.js';
 import { previewRetailWorkbook } from '../core/service/retail-xlsx.js';
 import { createDirectResearch } from './direct-research.js';
+import { createSelectionProfiles, selectionContext, conflictsWithSelection } from '../core/service/selection-profile.js';
+import { createDecisionChecklist } from '../core/service/decision-checklist.js';
 import { queryFastMossViaCodex } from './fastmoss-codex.js';
 import { createCollector } from '../collector/run.js';
 import { loadPlaywright, browserUsable } from '../collector/driver.js';
@@ -53,12 +55,14 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   };
   const collector = createCollector({ repos, services, paths });
   const providerResearch = createProviderResearch(repos.AnalysisRepository);
+  const profiles = createSelectionProfiles(repos.SettingsRepository);
+  const checklists = createDecisionChecklist(repos.AnalysisRepository);
   const host = createAssistantHost(repos.SettingsRepository, paths.root);
   const alliance = createTaobaoAlliance();
   const assistantJobs = new Map();
   let activeAssistantJob;
 
-  async function generateAssistantPlan(text) {
+  async function generateAssistantPlan(text, overrides, purpose) {
     if (await services.analysis.getMode() !== 'agent_assisted') {
       return err('PERMISSION_DENIED', '请在基础配置中开启 Agent 协作。', '开启后回到助手点击下一步');
     }
@@ -66,23 +70,50 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       return err('PERMISSION_DENIED', '网页内生成目前支持 Codex。请在基础配置选择 Codex。', '切换后回到助手点击下一步');
     }
     const controller = new AbortController();
+    const profile = await profiles.read();
+    if (!profile.ok) return profile;
+    if (overrides?.expectedVersion != null && overrides.expectedVersion !== profile.data.version) {
+      return err('STALE_WRITE', '个人选品设置已变化，请刷新助手后核对本轮设置', '刷新后保留原需求并重新生成');
+    }
+    const context = selectionContext(profile.data, overrides, text);
     let timer;
     let guidance;
     let localFallback = false;
     try {
       guidance = await Promise.race([
-        generateSelection(text, { signal: controller.signal }),
+        generateSelection(text, { signal: controller.signal, selectionContext: context, purpose }),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Codex timeout')), 12_000); }),
       ]);
     } catch {
       controller.abort();
       guidance = localAssistantGuidance(text);
       localFallback = true;
-      if (!guidance.queries.length) return err('STORAGE_FAILED', '暂未识别到商品名，请补充具体商品后重试。', '例如：20 元以内的 A5 笔记本');
+      if (!guidance.queries.length && purpose === 'buy') return err('STORAGE_FAILED', '暂未识别到商品名，请补充具体商品后重试。', '例如：20 元以内的 A5 笔记本');
     } finally {
       clearTimeout(timer);
     }
-    const started = await services.analysis.startAgentResearch({ taskType: guidance.taskType });
+    const suggestions = guidance.preference_suggestion;
+    if (!localFallback && typeof suggestions?.evidence === 'string' && suggestions.evidence.trim().length >= 4 &&
+      text.includes(suggestions.evidence.trim())) {
+      await submit({ type: 'SELECTION_PROFILE_UPDATE', action: 'suggest', expectedVersion: profile.data.version,
+        text: suggestions.text, kind: suggestions.kind, evidence: suggestions.evidence });
+    }
+    guidance = { ...guidance,
+      queries: guidance.queries.filter((query) => !conflictsWithSelection(query, context)),
+      recommendations: guidance.recommendations?.filter((row) => !conflictsWithSelection(row.name, context)),
+    };
+    if (purpose === 'sell' || purpose === 'source') {
+      const options = (guidance.recommendations || []).slice(0, 3).map(({ name, reason, check }) =>
+        ({ name, reason, check }));
+      return ok({ decision_options: options, purpose, localFallback,
+        platform: /TikTok|抖音海外|\bTK\b/i.test(text) ? 'tiktok_shop' : /亚马逊|Amazon/i.test(text) ? 'amazon' : /Ozon/i.test(text) ? 'ozon' : '',
+        market: /美国站|US\s*(?:站|market)/i.test(text) ? 'US' : '',
+      });
+    }
+    if (!guidance.queries.length) {
+      return err('STORAGE_FAILED', '当前方向与本轮排除条件冲突', '修改需求，或在本轮取消对应偏好');
+    }
+    const started = await services.analysis.startAgentResearch({ taskType: guidance.taskType }, context);
     if (!started.ok) return started;
     const sessionId = started.data.session.session_id;
     const staged = await submit({ type: 'GUIDED_PLAN_STAGE', sessionId, expectedVersion: started.data.session.version, localFallback,
@@ -102,7 +133,10 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     assistantJobs.set(job.id, job);
     activeAssistantJob = job;
     if (assistantJobs.size > 20) assistantJobs.delete(assistantJobs.keys().next().value);
-    void generateAssistantPlan(text).then((result) => {
+    const purpose = ['buy', 'sell', 'source'].includes(input.purpose) ? input.purpose
+      : /找货源|供应商|进货|拿货/u.test(text) ? 'source'
+        : /想卖|选品机会|销售机会|做.{0,30}(?:市[场場]|美国站|TikTok|电商|生意)|想做.{0,10}(?:TikTok|亚马逊|Ozon)/iu.test(text) ? 'sell' : 'buy';
+    void generateAssistantPlan(text, input.selectionOverrides, purpose).then((result) => {
       if (result.ok) { job.state = 'done'; job.result = result.data; }
       else { job.state = 'failed'; job.message = result.message; }
     }).catch(() => {
@@ -131,6 +165,13 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   }
 
   const handlers = {
+    SELECTION_PROFILE_UPDATE: (command) => profiles.update(command),
+    DECISION_CHECKLIST_SAVE: (command) => checklists.save(command),
+    COUNTEREXAMPLE_SAVE: (command) => services.analysis.saveCounterexample(command),
+    INTERVIEW_SCOPE_UPDATE: (command) => services.analysis.updateInterviewScope(command),
+    AGENT_RESEARCH_START: (command) => services.analysis.startAgentResearch(command),
+    AGENT_RESEARCH_GUIDANCE: (command) => services.analysis.applyAgentGuidance(command),
+    AGENT_RESEARCH_ANSWER: (command) => services.analysis.acceptAgentAnswer(command),
     ASSISTANT_HOST_UPDATE: (command) => host.update(command.host),
     PROVIDER_RESEARCH_SAVE: (command) => providerResearch.save(command.report, { direct: command.direct === true }),
     PROVIDER_RESEARCH_DISPLAY: (command) => providerResearch.addDisplayDetails(command.reportId, command.items),
@@ -322,6 +363,9 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   }
 
   return Object.freeze({
+    decisionChecklists: checklists.list,
+    counterexample: services.analysis.counterexample,
+    selectionProfile: profiles.read,
     directResearchStatus: direct.status,
     configureDirectResearch: direct.configure,
     directResearchSearch: async (input) => {
@@ -405,15 +449,35 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     assistantJob: (id) => ok(assistantJobs.get(id) || null),
     workBuddyHandoff: host.workBuddy,
     providerReports: providerResearch.list,
+    assistantHistory: async () => {
+      const [storedSessions, storedRuns] = await Promise.all([
+        repos.AnalysisRepository.list('session:'), repos.RunRepository.list(),
+      ]);
+      if (!storedSessions.ok) return storedSessions;
+      if (!storedRuns.ok) return storedRuns;
+      const byBatch = new Map(storedSessions.data.map(({ value }) => value)
+        .filter((session) => session?.batch_id && session.session_id)
+        .map((session) => [session.batch_id, session]));
+      const completed = storedRuns.data.filter((run) => run.ended_at && byBatch.has(run.batch_id))
+        .sort((a, b) => String(b.ended_at).localeCompare(String(a.ended_at)));
+      return ok(await Promise.all(completed.map(async (run) => {
+        const session = byBatch.get(run.batch_id);
+        const draft = (await repos.AnalysisRepository.get(`plan-draft:${session.session_id}`)).data;
+        return { sessionId: session.session_id, batchId: run.batch_id, endedAt: run.ended_at,
+          title: draft?.requirements_summary || draft?.requirements || draft?.queries?.join('、') || '选品采集',
+          count: run.stored ?? 0 };
+      })));
+    },
     guidedStatus: async (id) => {
       const research = await services.analysis.getResearch(id);
-      if (!research.ok || !research.data.draft?.requirements) {
+      if (!research.ok || !research.data.draft ||
+        (!research.data.draft.requirements && research.data.session.state !== 'plan_confirmed')) {
         return err('STALE_WRITE', '这个引导任务不可用', '回到对话打开最新的需求卡');
       }
       const { session, draft } = research.data;
       const run = session.batch_id ? (await repos.RunRepository.find(session.batch_id)).data : null;
       const facts = run?.ended_at ? (await repos.AnalysisRepository.get(`facts:${run.batch_id}`)).data : null;
-      const localRecommendations = draft.local_fallback ? localAssistantGuidance(draft.requirements).recommendations : [];
+      const localRecommendations = draft.local_fallback && draft.requirements ? localAssistantGuidance(draft.requirements).recommendations : [];
       const displayDraft = localRecommendations.length > (draft.recommendations?.length || 0)
         ? { ...draft, recommendations: localRecommendations } : draft;
       return ok({ session, draft: displayDraft, run, facts, needs_local_repair: session.state === 'plan_draft' && needsLocalDraftRepair(draft) });
@@ -452,9 +516,9 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     effectivePlan: () => services.analysis.effectivePlan(),
     agentNext: () => services.analysis.nextAgentSession(),
     agentResearch: (id) => services.analysis.getResearch(id),
-    agentStart: (c) => services.analysis.startAgentResearch(c),
-    agentGuidance: (c) => services.analysis.applyAgentGuidance(c),
-    agentAnswer: (c) => services.analysis.acceptAgentAnswer(c),
+    agentStart: (c) => submit({ ...c, type: 'AGENT_RESEARCH_START' }),
+    agentGuidance: (c) => submit({ ...c, type: 'AGENT_RESEARCH_GUIDANCE' }),
+    agentAnswer: (c) => submit({ ...c, type: 'AGENT_RESEARCH_ANSWER' }),
     collector, services, repos,
   });
 }

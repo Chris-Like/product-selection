@@ -13,10 +13,17 @@
       <span class="tab active" aria-current="page">智能选品助手</span>
       <a id="assistant-workbench" class="tab" href="/">专业工作台</a>
       <a id="assistant-settings" class="tab" href="/?view=config">基础配置</a>
+      <a class="tab profile-nav" href="/#profile">个人中心</a>
     </nav>
   </header>
   <main class="assistant-guide">
     <div class="page-heading"><h1>智能选品助手</h1></div>
+    <details id="guide-history" class="card">
+      <summary id="guide-history-title">历史采集</summary>
+      <p id="guide-history-status" class="hint" role="status"></p>
+      <div id="guide-history-list" class="list"></div>
+      <a href="/?batch=all#results">查看工作台全部采集轮次</a>
+    </details>
     <section class="card assistant-card" aria-labelledby="guide-step">
       <ol id="guide-stages" class="guide-stages" aria-label="选品步骤" hidden>
         <li><span class="stage-icon" aria-hidden="true">1</span>需求</li>

@@ -35,7 +35,9 @@ description: 个人自用选品台。启动本机页面、维护采集站点与�
 1. 若服务未启动，运行 `scripts/start.mjs`；若用户尚未选择 Agent 协作，提示其在网页配置后继续。
 2. **由插件自动分类，不能把任务类型问题抛给用户**：没有明确方向、询问机会或说“还没想好”用 `opportunity_discovery`；已有商品、场景、类目或风格需要核验用 `direction_validation`；要求复看、比较上次候选或查看变化用 `candidate_follow_up`。仅当三者都无法判断时才问一个自然语言澄清问题。随后运行 `node scripts/guide.mjs start <taskType>`，记录返回的 `session_id` 和 `version`。
 3. 用一句话复述目标，主动给出一到两个可查的方向。已知信息足以拟定计划时直接写草案。只有答案会改变检索范围时才问一个问题，并给可直接选用的答案。用 `node scripts/guide.mjs question <sessionId> <version> <field> "问题" "原因"` 写回，再等待回答。
+   会话的 `selection_context` 是本轮已纳入的偏好与自定义指令。用它调整候选、检索词和反例。用户不确定时给具体可比较的两种验证方式，允许先看证据。若用户明确要求调整本轮设置，在拟草案前用第二个 JSON 参数重新开始，例如 `start <taskType> '{"skipIds":["偏好 ID"],"instructionEnabled":false}'`。可用 `instructionText` 改写本轮指令。个人中心的长期设置由用户确认修改。
 4. 用户回答后，运行 `node scripts/guide.mjs answer <sessionId> <version> "回答"`。基于返回的新版本，继续问一个问题，或形成草案。
+   最多主动追问三次。每次同时给「跳过，先看草案」，用户跳过时运行 `skip <sessionId> <version>`。第三个回答或跳过后，服务直接保存草案。缺失条件标为待核对，可用 `scope <sessionId> <version> <targetSite> "搜索词1|搜索词2"` 补充。不要因跳过而触发采集。
 5. 整理成一两句可供用户核对的需求摘要。用 `node scripts/guide.mjs stage <sessionId> <version> "搜索词1|搜索词2" "关注点" "反例检查" "预算上限" "需求摘要"` 准备需求卡，没有预算时金额传空字符串。先在对话中展示需求摘要，提供 `assistant_url` 作为「打开需求卡」链接。用户也可留在对话中回复「生成搜索词」或提出修改。修改需求后用当前版本重新 `stage`。
    网页打开需求卡时自动展示宿主准备的建议，用户可修改搜索词并开始采集。用户留在对话中回复「生成搜索词」时，先用 `session <sessionId>` 读取当前步骤。需求待预览时调用 `preview <sessionId> <version>`（已预览时直接读取结果）。给出可修改的搜索词、查找范围、关注点与未知内容，再邀请用户说「开始采集」。
    展示计划时可以先用 `node scripts/guide.mjs readiness` 检查是否可开始。返回 `setup_url` 时，只说明当前需要的操作，并给出对应设置链接。完成设置后沿用这份草案。
@@ -45,6 +47,7 @@ description: 个人自用选品台。启动本机页面、维护采集站点与�
    若执行返回 `setup`，本轮还未开始，草案保持原样。请用户按链接完成设置后说「继续」，然后沿用本次明确授权提交同一份草案。部分完成时同时说明已有观察和未完成的查询。没有有效样本时，不给商品判断。
    用 `facts.queries` 对照各检索方向，用 `facts.budget` 说明预算内、超预算、缺价格分别有多少条。保留「页面展示价」和「观察条数」的口径。同一商品可能出现在多条查询里，不能用观察条数代替独立商品数。
    若用户从网页开始采集，回到对话后通过 `session <sessionId>` 读取本轮进度和事实，使用已存在的结果。
+   需要保存反例时，先用 `counterexample <batchId>` 读取本轮证伪条件和观察 ID。使用 `save-counterexample '<JSON>'` 提交 `batchId / expectedVersion / falsifierId / status / observationIds / explanation`，首次版本传 0，否则用返回的 `assessment.version`。有实际反例用 `supported` 并引用本轮观察。证据不足用 `insufficient` 且观察 ID 留空。未设条件用 `no_falsifier`、`falsifierId: null` 且观察 ID 留空。由用户判断证据能否推翻方向。
 
 `next` 用于领取遗留的待处理任务；`session <sessionId>` 用于在丢失上下文后读取任务状态。宿主自行根据回答组织下一问与草案，必须标明未知项、采集范围和反例，不把探索性判断说成市场事实。
 

@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { ok, err } from '../shared/result.js';
 import { budgetGroup, comparableDisplayPrice } from '../domain/snapshot/display-price.js';
+import { selectionContext, conflictsWithSelection } from './selection-profile.js';
 
 const hash = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
+const INTERVIEW_LIMIT = 3;
 const templates = [
   ['price', '先看本轮价格分布'], ['shop', '先看店铺聚集与分散'], ['counter', '先找不符合当前直觉的样本'],
 ];
@@ -68,8 +70,15 @@ function keywordFromMessage(value) {
 
 function normalizeSelectionText(text) {
   return text.normalize('NFKC').replace(/(\d)\s*[快塊](?=\s*[钱錢])/gu, '$1块')
-    .replace(/(块\s*)錢/gu, '$1钱').replace(/以內|之內/gu, (unit) => `${unit[0]}内`).trim();
+    .replace(/(块\s*)錢/gu, '$1钱').replace(/以內|之內/gu, (unit) => `${unit[0]}内`)
+    .replace(/(\d)\s*远(?=\s*(?:以内|以下|之内|内)(?:[，,。；;\s]|$))/gu, '$1元').trim();
 }
+
+const automotiveDirections = [
+  { name: '汽车内饰缝隙软毛清洁刷', reason: '用于清理中控和饰板缝隙，无需接电，基本不依赖车型。', check: '核对刷头宽度、掉毛或划伤反馈，以及预算内是否为完整套装。' },
+  { name: '车用超细纤维玻璃清洁布', reason: '用于擦玻璃和后视镜，规格可直接对照。', check: '核对尺寸、片数、掉絮及水痕反馈；留意低价是否只对应小尺寸单片。' },
+  { name: '汽车后备箱防滑固定挡块', reason: '用于减少后备箱里的物品滑动，安装方式可以实测。', check: '核对挡块尺寸和垫面要求，重点看不粘、滑动和不适配的反馈。' },
+];
 
 export function localAssistantGuidance(requirements) {
   const text = normalizeSelectionText(requirements);
@@ -84,20 +93,28 @@ export function localAssistantGuidance(requirements) {
   const preferred = preferences ? preferences.split(/[、，,]|和/u).map(keywordFromMessage).filter(Boolean) : [];
   const stationery = /^(?:学生(?:用|实用)?\s*)?文具(?:用品)?$/u.test(keyword);
   const studentStationery = stationery && /学生|上学|课堂/u.test(text);
-  const recommendations = stationery ? studentStationeryDirections : [];
+  const automotive = /^(?:汽车|车载|车用)\s*用品$/u.test(keyword) && /退货少|实用/u.test(text);
+  const recommendations = stationery ? studentStationeryDirections : automotive ? automotiveDirections : [];
   const seeds = recommendations.length && (studentStationery || !preferred.length) ? recommendations.map(({ name }) => name) : [keyword];
   const queries = [...new Set([...preferred, ...seeds].filter(Boolean))].slice(0, seeds.length > 1 ? GUIDED_QUERY_LIMIT : 3);
   const taskType = /选品|销售机会|好卖/u.test(text) ? 'opportunity_discovery' : 'direction_validation';
   const maxPrice = match ? budgetLimit(Number(match[1] || match[2] || match[3])) : null;
-  const summary = studentStationery ? '学生实用文具，优先核对做工、材质和日常使用需求。' : null;
+  const summary = studentStationery ? '学生实用文具，优先核对做工、材质和日常使用需求。'
+    : automotive ? '先看用途明确、无需接电的汽车用品。低退货是待验证目标，优先核对适配、规格与包装。' : null;
   return { requirements, summary, recommendations, queries, taskType, max_price: maxPrice,
-    signal_watch: studentStationery ? '核对学生日常用途、套装数量与规格。质量可先查纸张厚度、笔芯规格或文件袋材质，再抽查评价或样品。' : null,
-    falsifier: studentStationery ? '排除低价配件、规格不明和大包装起批。是否愿意购买需再验证。' : null };
+    signal_watch: studentStationery ? '核对学生日常用途、套装数量与规格。质量可先查纸张厚度、笔芯规格或文件袋材质，再抽查评价或样品。'
+      : automotive ? '核对是否无需接电、是否需要按车型购买，以及完整商品的价格。当前未获取实际退货率。' : null,
+    falsifier: studentStationery ? '排除低价配件、规格不明和大包装起批。是否愿意购买需再验证。'
+      : automotive ? '若预算内价格只对应配件或小规格，或需要按车型适配、易掉落或损伤内饰，应暂缓该方向。' : null };
 }
 
 export function needsLocalDraftRepair(draft) {
-  return Boolean(draft?.local_fallback && !draft.local_queries_edited && draft.queries?.some((query) =>
-    /^(?:我(?:想|选品)|帮我)|^\s*\d+(?:\.\d+)?\s*(?:元|块\s*钱?|圆)\s*(?:以内|以下|之内|内)/u.test(normalizeSelectionText(query))));
+  if (!draft?.local_fallback || draft.local_queries_edited) return false;
+  const queries = draft.queries || [];
+  if (queries.some((query) => /^(?:我(?:想|选品)|帮我)|^\s*\d+(?:\.\d+)?\s*(?:元|块\s*钱?|圆)\s*(?:以内|以下|之内|内)/u.test(normalizeSelectionText(query)))) return true;
+  const requirements = draft.requirements || '';
+  if (queries.length !== 1 || !/^(?:汽车|车载|车用)\s*用品$/u.test(queries[0]) || !/退货少|实用/u.test(requirements)) return false;
+  return !draft.recommendations?.length;
 }
 
 function entryForKeyword(entry, keyword) {
@@ -112,7 +129,7 @@ function localQuestion(session) {
   const common = { source: 'local_template', is_estimate: true, evidence_keys: [] };
   if (session.task_type === 'opportunity_discovery') {
     if (turn === 0) return { ...common, field: 'seed_type', question: '你想从哪里开始找？', why_now: '这会决定本轮探索从类目场景、近期看到的词，还是已有竞品切入。', suggested_answers: ['已有类目或使用场景', '近期看到的词', '某个竞品或店铺', '我还不确定'] };
-    if (turn === 1) return { ...common, field: 'category_or_scene', question: '请补充一个想研究的类目、使用场景或词。', why_now: '当前还不能形成可执行的站内检索词；留空时只能使用站点默认入口。', suggested_answers: [] };
+    if (turn === 1) return { ...common, field: 'category_or_scene', question: '请补充一个想研究的类目、使用场景或词。', why_now: '这会形成可执行的检索词。现在也可以先查看草案。', suggested_answers: [] };
   }
   if (session.task_type === 'direction_validation') {
     if (turn === 0) return { ...common, field: 'direction_text', question: '你想验证什么商品、风格或使用场景？', why_now: '我会把你的描述整理为可编辑的检索词，不把它当作已证实的市场事实。', suggested_answers: [] };
@@ -129,10 +146,11 @@ function draftFromSession(session) {
   const answers = session.answers || {};
   const raw = session.task_type === 'direction_validation' ? answers.direction_text
     : session.task_type === 'opportunity_discovery' ? answers.category_or_scene
-      : null;
+      : answers.candidate_ref;
   const keyword = keywordFromMessage(raw);
   const unknown = [];
-  if (!keyword) unknown.push('尚未提供可执行检索词，将使用站点默认入口；可在确认前补充');
+  if (!keyword) unknown.push('检索词待核对');
+  if (session.target_site_required && !session.target_site) unknown.push('目标站点待核对');
   if (!answers.signal_watch && session.task_type === 'direction_validation') unknown.push('未设置本轮关注点');
   return {
     draft_id: `draft:${randomUUID()}`, session_id: session.session_id, task_type: session.task_type,
@@ -172,6 +190,8 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
       falsifier: c.falsifier || null,
       coverage_mode: c.coverage_mode === 'compared_queries' ? 'compared_queries' : 'single_query_exploration',
       max_price: budgetLimit(c.max_price),
+      ...(c.selection_context && { selection_context: c.selection_context }),
+      ...(Array.isArray(c.unknown) && c.unknown.length && { unknown: c.unknown }),
     };
     await analysis.set(`intent:${batchId}`, intent); return ok(intent);
   }
@@ -184,6 +204,9 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     const keywords = intent?.keywords?.length ? intent.keywords : [q];
     const plan = { plan_id: `plan:${randomUUID()}`, batch_id: c.batchId, intent_id: intent?.intent_id || null, intent_version: intent?.version || null, plan_version: 1, source: 'deterministic_compiler', as_of: new Date().toISOString(), units: keywords.map((keyword, i) => ({ query_id: `q:${i + 1}`, site_id: c.siteId || 'taobao', keyword, page: 1, entry_url: entryForKeyword(entry, keyword) })), coverage_declaration: { queries: keywords, planned_units: keywords.length, executed_units: [], failed_units: [], has_control_query: intent?.coverage_mode === 'compared_queries' } };
     plan.max_price = intent?.max_price ?? null;
+    if (intent?.unknown) plan.coverage_declaration.pending_checks = intent.unknown;
+    if (intent?.falsifier) plan.falsifier = { id: hash([plan.plan_id, intent.falsifier]), text: intent.falsifier };
+    if (intent?.selection_context) plan.selection_context = intent.selection_context;
     await analysis.set(`plan:${c.batchId}`, plan); return ok(plan);
   }
   async function facts(batchId, { plan, queryResults = [] } = {}) {
@@ -204,6 +227,8 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
         };
       }),
       unattributed_observations: rows.filter((row) => !knownQueries.has(row.query_id)).length,
+      selection_exclusions: rows.filter((row) => conflictsWithSelection(row.title || '', plan?.selection_context))
+        .map((row) => ({ id: row.snapshot_id || row.id || row.item_id, reason: '标题命中带电商品排除条件' })),
       declaration: '本轮便利样本。价格为页面展示值，预算统计以观察条数为单位。',
     };
     await analysis.set(`facts:${batchId}`, value); return ok(value);
@@ -214,7 +239,7 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     request.input_digest = hash(request); await analysis.set(`agent-request:${request.request_id}`, request); return ok(request);
   }
 
-  async function startResearch(c = {}) {
+  async function startResearch(c = {}, context) {
     if (!TASK_TYPES.has(c.taskType)) return err('STORAGE_FAILED', '未知的选品任务', '请选择找机会、验证方向或跟踪候选');
     const mode = c.mode || await getMode();
     const session = {
@@ -222,6 +247,9 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
       state: mode === 'agent_assisted' ? 'agent_pending' : 'questioning',
       turn: 0, answers: {}, current_turn: null, draft_id: null,
       created_at: new Date().toISOString(), updated_at: new Date().toISOString(), version: 1,
+      selection_context: context || selectionContext((await settings.get()).data?.selection_profile, c.selectionOverrides),
+      target_site_required: c.targetSiteRequired === true,
+      target_site: typeof c.targetSite === 'string' ? c.targetSite.trim().slice(0, 80) || null : null,
     };
     let request = null;
     if (mode === 'agent_assisted') {
@@ -317,12 +345,12 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     const value = c.skip ? null : String(c.answer || '').trim().slice(0, 500);
     const answers = { ...session.answers, [question.field]: value };
     const nextSession = { ...session, answers, turn: session.turn + 1, version: session.version + 1, current_turn: null, updated_at: new Date().toISOString() };
-    const next = localQuestion(nextSession);
+    const next = c.skip || nextSession.turn >= INTERVIEW_LIMIT ? null : localQuestion(nextSession);
     if (next) {
       nextSession.current_turn = { ...next, turn_id: `turn:${randomUUID()}`, turn: nextSession.turn, as_of: new Date().toISOString() };
       await analysis.set(`session-turn:${nextSession.session_id}:${nextSession.turn}`, nextSession.current_turn);
     } else {
-      const draft = draftFromSession(nextSession);
+      const draft = { ...draftFromSession(nextSession), ...(c.skip && { interview_stopped: true }) };
       nextSession.state = 'plan_draft'; nextSession.draft_id = draft.draft_id;
       await analysis.set(`plan-draft:${nextSession.session_id}`, draft);
     }
@@ -337,8 +365,21 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     if (session.state !== 'plan_draft' || !found.data.draft) return err('STALE_WRITE', '当前没有可确认的计划草案', '完成本次访谈后再确认计划');
     if (Number(c.expectedVersion) !== Number(session.version)) return err('STALE_WRITE', '计划草案已变化', '刷新后重新确认');
     const draft = found.data.draft;
+    if (session.target_site_required && !session.target_site) {
+      return err('STORAGE_FAILED', '目标站点待核对', '补齐目标站点后再确认查询');
+    }
+    if (session.target_site && session.target_site !== (c.siteId || 'taobao')) {
+      return err('STORAGE_FAILED', '目标站点与本次采集入口不同', '到目标平台查询，并把报告关联到选品核对清单');
+    }
+    if ((draft.interview_stopped || session.target_site_required) && !draft.queries.length) {
+      return err('STORAGE_FAILED', '检索词待核对', '补齐搜索词后再确认计划');
+    }
+    if (draft.queries.some((query) => conflictsWithSelection(query, session.selection_context))) {
+      return err('STORAGE_FAILED', '搜索词命中了本轮带电商品排除条件', '修改搜索词，或调整本轮偏好后重新生成');
+    }
     const batchId = `batch:${randomUUID()}`;
-    const intent = await setIntent({ batchId, keywords: draft.queries, guided: Boolean(draft.requirements), source: draft.source, focus_scene: session.answers.category_or_scene || session.answers.direction_text || null, falsifier: draft.falsifier, max_price: draft.max_price, task_type: session.task_type, mode: session.mode });
+    const intent = await setIntent({ batchId, keywords: draft.queries, guided: Boolean(draft.requirements), source: draft.source, focus_scene: session.answers.category_or_scene || session.answers.direction_text || null, falsifier: draft.falsifier, max_price: draft.max_price, task_type: session.task_type, mode: session.mode,
+      selection_context: session.selection_context, unknown: draft.unknown });
     if (!intent.ok) return intent;
     const plan = await compile({ batchId, siteId: c.siteId || 'taobao' });
     if (!plan.ok) return plan;
@@ -362,9 +403,9 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
       .sort((a, b) => String(a.updated_at).localeCompare(String(b.updated_at)))[0] || null;
     return ok(pending ? { session: pending, request: (await analysis.get(`agent-request:${pending.request_id}`)).data } : null);
   }
-  async function startAgentResearch(c = {}) {
+  async function startAgentResearch(c = {}, context) {
     if (await getMode() !== 'agent_assisted') return err('PERMISSION_DENIED', '当前未启用 Agent 协作', '请先在配置页选择 Agent 协作');
-    return startResearch({ ...c, mode: 'agent_assisted' });
+    return startResearch({ ...c, mode: 'agent_assisted' }, context);
   }
   async function applyAgentGuidance(c = {}) {
     const found = await getResearch(c.sessionId);
@@ -378,6 +419,7 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     }
     if (Number(c.expectedVersion) !== Number(session.version)) return err('STALE_WRITE', 'AI 基于旧版本生成内容', '重新领取任务后再提交');
     if (type === 'question') {
+      if (session.turn >= INTERVIEW_LIMIT) return finishInterview(session);
       const field = String(c.guidance.field || '').trim().slice(0, 64);
       const question = String(c.guidance.question || '').trim().slice(0, 300);
       if (!field || !question) return err('STORAGE_FAILED', 'AI 问题不完整', '需包含字段名和一个明确问题');
@@ -389,9 +431,16 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     }
     if (type === 'plan_draft' || type === 'guided_plan') {
       const guided = type === 'guided_plan';
-      const queries = Array.isArray(c.guidance.queries) ? c.guidance.queries.map((x) => keywordFromMessage(x)).filter(Boolean).slice(0, guided ? GUIDED_QUERY_LIMIT : 3) : [];
-      const draft = { ...draftFromSession(session), draft_id: `draft:${randomUUID()}`, source: 'host_llm', queries, keyword: queries[0] || '', signal_watch: c.guidance.signal_watch ? String(c.guidance.signal_watch).slice(0, 200) : null, falsifier: c.guidance.falsifier ? String(c.guidance.falsifier).slice(0, 300) : null, unknown: Array.isArray(c.guidance.unknown) ? c.guidance.unknown.map((x) => String(x).slice(0, 200)).slice(0, 5) : [] };
+      const queries = Array.isArray(c.guidance.queries) ? c.guidance.queries.map((x) => keywordFromMessage(x))
+        .filter((query) => query && !conflictsWithSelection(query, session.selection_context)).slice(0, guided ? GUIDED_QUERY_LIMIT : 3) : [];
+      const base = draftFromSession(session);
+      const unknown = [...new Set([
+        ...base.unknown.filter((item) => item !== '检索词待核对' || !queries.length),
+        ...(Array.isArray(c.guidance.unknown) ? c.guidance.unknown.map((x) => String(x).slice(0, 200)).slice(0, 5) : []),
+      ])];
+      const draft = { ...base, source: 'host_llm', queries, keyword: queries[0] || '', signal_watch: c.guidance.signal_watch ? String(c.guidance.signal_watch).slice(0, 200) : null, falsifier: c.guidance.falsifier ? String(c.guidance.falsifier).slice(0, 300) : null, unknown };
       draft.max_price = budgetLimit(c.guidance.max_price);
+      draft.selection_summary = typeof c.guidance.selection_summary === 'string' ? c.guidance.selection_summary.trim().slice(0, 300) : '';
       if (guided && c.localFallback) {
         draft.source = 'local_template';
         draft.local_fallback = true;
@@ -477,11 +526,71 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     const question = session.current_turn;
     const answers = { ...session.answers, [question.field]: c.skip ? null : String(c.answer || '').trim().slice(0, 500) };
     const next = { ...session, answers, turn: session.turn + 1, state: 'agent_pending', current_turn: null, version: session.version + 1, updated_at: new Date().toISOString() };
+    if (c.skip || next.turn >= INTERVIEW_LIMIT) return finishInterview(next, false);
     const request = await createRequest({ kind: 'guidance', sessionId: next.session_id, turn: next.turn, expectedVersion: next.version });
     if (!request.ok) return request;
     next.request_id = request.data.request_id;
     await analysis.set(`session:${next.session_id}`, next);
     return ok({ session: next, request: request.data });
   }
-  return Object.freeze({ getMode, setMode, guide, setIntent, compile, facts, createRequest, startResearch, getResearch, activeResearch, getProfessionalPlan, effectivePlan, draftProfessionalPlan, confirmProfessionalPlan, answerResearch, confirmPlan, cancelResearch, nextAgentSession, startAgentResearch, applyAgentGuidance, acceptAgentAnswer, updateGuidedPlan });
+  async function finishInterview(session, increment = true) {
+    const draft = { ...draftFromSession(session), source: 'local_template', interview_stopped: true };
+    const next = { ...session, state: 'plan_draft', draft_id: draft.draft_id, current_turn: null,
+      request_id: null, version: session.version + Number(increment), updated_at: new Date().toISOString() };
+    await analysis.set(`plan-draft:${session.session_id}`, draft);
+    await analysis.set(`session:${session.session_id}`, next);
+    return ok({ session: next, draft, question: null, request: null });
+  }
+
+  async function updateInterviewScope(c) {
+    const found = await getResearch(c.sessionId);
+    if (!found.ok) return found;
+    const { session, draft } = found.data;
+    if (session.state !== 'plan_draft' || !draft || Number(c.expectedVersion) !== session.version) {
+      return err('STALE_WRITE', '草案已变化', '刷新后再补充站点和搜索词');
+    }
+    const queries = Array.isArray(c.queries) ? [...new Set(c.queries.filter((entry) => typeof entry === 'string').map(keywordFromMessage).filter(Boolean))] : [];
+    if (queries.length > GUIDED_QUERY_LIMIT) return err('STORAGE_FAILED', '搜索词过多', '减少搜索词再保存');
+    const target = typeof c.targetSite === 'string' ? c.targetSite.trim().slice(0, 80) : '';
+    const next = { ...session, target_site: target || null, version: session.version + 1, updated_at: new Date().toISOString() };
+    const updated = { ...draft, queries, keyword: queries[0] || '', unknown: [
+      ...draft.unknown.filter((item) => !['目标站点待核对', '检索词待核对'].includes(item)),
+      ...(!target && next.target_site_required ? ['目标站点待核对'] : []), ...(!queries.length ? ['检索词待核对'] : []),
+    ] };
+    await analysis.set(`plan-draft:${session.session_id}`, updated);
+    await analysis.set(`session:${session.session_id}`, next);
+    return getResearch(session.session_id);
+  }
+
+  async function counterexample(batchId) {
+    const plan = (await analysis.get(`plan:${batchId}`)).data;
+    if (!plan) return err('STORAGE_FAILED', '找不到本轮计划', '选择一个已有采集轮次');
+    const legacy = !plan.falsifier && plan.intent_id ? (await analysis.get(`intent:${batchId}`)).data?.falsifier : null;
+    const falsifier = plan.falsifier || (legacy ? { id: hash([plan.plan_id, legacy]), text: legacy } : null);
+    const saved = (await analysis.get(`counterexample:${batchId}`)).data;
+    const rows = ((await snapshots.findByBatch(batchId)).data || []).filter((row) => row.record_status === 'stored');
+    return ok({ batchId, falsifier, assessment: saved?.falsifier_id === (falsifier?.id ?? null) ? saved : null,
+      observations: rows.map(({ snapshot_id, title, source_url }) => ({ id: snapshot_id, title, url: source_url })) });
+  }
+
+  async function saveCounterexample(c) {
+    const result = await counterexample(c.batchId);
+    if (!result.ok) return result;
+    const { falsifier, observations, assessment } = result.data;
+    const version = assessment?.version || 0;
+    if (c.expectedVersion !== version) {
+      return err('STALE_WRITE', '本轮反例记录已更新', '刷新结果后重新核对');
+    }
+    const expected = falsifier ? ['supported', 'insufficient'] : ['no_falsifier'];
+    const evidenceIds = Array.isArray(c.observationIds) ? [...new Set(c.observationIds)] : [];
+    const ids = new Set(observations.map(({ id }) => id).filter(Boolean));
+    const explanation = typeof c.explanation === 'string' ? c.explanation.trim().slice(0, 800) : '';
+    if (c.falsifierId !== (falsifier?.id ?? null) || !expected.includes(c.status) ||
+      (c.status === 'supported' ? !explanation || !evidenceIds.length || evidenceIds.length > 10 || evidenceIds.some((id) => !ids.has(id)) : evidenceIds.length)) {
+      return err('STORAGE_FAILED', '反例状态或引用不匹配', '引用本轮证伪条件和观察记录，或标为证据不足');
+    }
+    await analysis.set(`counterexample:${c.batchId}`, { status: c.status, falsifier_id: c.falsifierId, observation_ids: evidenceIds, explanation, version: version + 1 });
+    return counterexample(c.batchId);
+  }
+  return Object.freeze({ getMode, setMode, guide, setIntent, compile, facts, createRequest, startResearch, getResearch, activeResearch, getProfessionalPlan, effectivePlan, draftProfessionalPlan, confirmProfessionalPlan, answerResearch, confirmPlan, cancelResearch, nextAgentSession, startAgentResearch, applyAgentGuidance, acceptAgentAnswer, updateGuidedPlan, updateInterviewScope, counterexample, saveCounterexample });
 }

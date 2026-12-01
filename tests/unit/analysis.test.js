@@ -11,6 +11,19 @@ test('本机选品草案保留明确预算和商品偏好', () => {
   assert.equal(localAssistantGuidance('A5 笔记本').max_price, null);
 });
 
+test('汽车用品的实用与低退货需求生成可核对方向，纠正预算单位错字', () => {
+  const requirements = '汽车用品，退货少，实用，50远以内 。';
+  const draft = localAssistantGuidance(requirements);
+  assert.equal(draft.max_price, 50);
+  assert.equal(draft.recommendations.length, 3);
+  assert.ok(draft.queries.every((query) => query !== '汽车用品'));
+  assert.match(draft.summary, /低退货是待验证目标/);
+  assert.match(draft.signal_watch, /未获取实际退货率/);
+  const old = { requirements, local_fallback: true, queries: ['汽车用品'], recommendations: [] };
+  assert.equal(needsLocalDraftRepair(old), true);
+  assert.equal(needsLocalDraftRepair({ ...old, local_queries_edited: true }), false);
+});
+
 test('识别 30 快钱的原始输入，旧草案可自动识别并修复', () => {
   const requirements = '我选品30快钱以内的文具，要求质量好 学生比较实用且愿意买的 不得不买的文具';
   const guidance = localAssistantGuidance(requirements);
@@ -171,10 +184,29 @@ test('本机访谈的跳过不会阻断草案，旧版本回答会被拒绝', as
   assert.equal(stale.ok, false);
   assert.equal(stale.code, 'STALE_WRITE');
   const first = await s.answerResearch({ sessionId: started.data.session.session_id, expectedVersion: 1, skip: true });
-  const second = await s.answerResearch({ sessionId: started.data.session.session_id, expectedVersion: 2, skip: true });
   assert.equal(first.ok, true);
-  assert.equal(second.data.session.state, 'plan_draft');
-  assert.equal(second.data.draft.queries.length, 0);
+  assert.equal(first.data.session.state, 'plan_draft');
+  assert.equal(first.data.draft.queries.length, 0);
+  assert.equal((await s.confirmPlan({ sessionId: started.data.session.session_id, expectedVersion: 2 })).ok, false);
+});
+
+test('宿主同一任务最多三问，目标站点和搜索词补齐后才确认', async () => {
+  const s = make();
+  await s.setMode('agent_assisted');
+  let { session } = (await s.startAgentResearch({ taskType: 'direction_validation', targetSiteRequired: true })).data;
+  for (let n = 0; n < 3; n += 1) {
+    const asked = await s.applyAgentGuidance({ sessionId: session.session_id, expectedVersion: session.version,
+      guidance: { type: 'question', field: n ? `field_${n}` : 'direction_text', question: '补充一个会改变检索的问题' } });
+    assert.equal(asked.data.session.state, 'questioning');
+    const answer = await s.acceptAgentAnswer({ sessionId: session.session_id, expectedVersion: asked.data.session.version, answer: '薄桌板理线夹' });
+    session = answer.data.session;
+  }
+  assert.equal(session.state, 'plan_draft');
+  assert.equal((await s.applyAgentGuidance({ sessionId: session.session_id, expectedVersion: session.version, guidance: { type: 'question' } })).ok, false);
+  assert.equal((await s.confirmPlan({ sessionId: session.session_id, expectedVersion: session.version })).ok, false);
+  const updated = await s.updateInterviewScope({ sessionId: session.session_id, expectedVersion: session.version, targetSite: 'taobao', queries: ['薄桌板理线夹'] });
+  assert.equal(updated.data.draft.unknown.includes('目标站点待核对'), false);
+  assert.equal((await s.confirmPlan({ sessionId: session.session_id, expectedVersion: updated.data.session.version })).ok, true);
 });
 
 test('宿主 AI 桥接只能领取待处理任务，并在用户确认前不生成采集计划', async () => {

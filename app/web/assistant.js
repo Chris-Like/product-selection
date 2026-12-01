@@ -1,4 +1,5 @@
 import { el, clearNode } from './lib/render.js';
+import { selectionOverrides } from './lib/selection-profile.js';
 
 const step = document.querySelector('#guide-step');
 const stages = document.querySelector('#guide-stages');
@@ -22,6 +23,31 @@ function setSession(id) {
   endpoint = `/api/assistant-guide/${encodeURIComponent(id)}`;
   document.querySelector('#assistant-workbench').href = `/?assistant=${encodeURIComponent(id)}`;
   document.querySelector('#assistant-settings').href = configUrl();
+}
+
+let historyRequest = 0;
+async function loadAssistantHistory() {
+  const reading = ++historyRequest;
+  const status = document.querySelector('#guide-history-status');
+  const list = document.querySelector('#guide-history-list');
+  try {
+    const entries = await request('/api/assistant-history');
+    if (reading !== historyRequest) return;
+    document.querySelector('#guide-history-title').textContent = `历史采集（${entries.length} 轮）`;
+    status.textContent = entries.length ? '' : '暂无已结束的助手采集。';
+    list.replaceChildren(...entries.map((entry) => {
+      const href = `/assistant.html?session=${encodeURIComponent(entry.sessionId)}`;
+      const when = new Date(entry.endedAt);
+      return el('div', { class: 'row' }, [
+        el('a', { href, class: 'grow', text: entry.title,
+          ...(entry.sessionId === sessionId && { 'aria-current': 'page' }) }),
+        el('span', { class: 'footnote', text: `${Number.isNaN(when.getTime()) ? '' : when.toLocaleString('zh-CN') } · ${entry.count} 条观察` }),
+        el('a', { href: `/?batch=${encodeURIComponent(entry.batchId)}&assistant=${encodeURIComponent(entry.sessionId)}#results`, text: '商品明细' }),
+      ]);
+    }));
+  } catch {
+    if (reading === historyRequest) status.textContent = '暂时无法读取助手历史，可先查看工作台的采集轮次。';
+  }
 }
 
 async function request(path, body) {
@@ -94,11 +120,12 @@ nextToggle.addEventListener('click', () => {
   nextBody.hidden = !nextBody.hidden;
   nextToggle.setAttribute('aria-expanded', String(!nextBody.hidden));
   if (nextBody.hidden) return;
-  const goal = nextBody.querySelector('textarea') || renderIntake(nextBody);
+  const goal = nextBody.querySelector('#assistant-intake') || renderIntake(nextBody);
   goal.focus();
 });
 
 function renderResult({ session, draft, run, facts, capture_error }) {
+  if (run?.ended_at) void loadAssistantHistory();
   showStage(3, '采集结果');
   clearNode(panel);
   panel.append(el('p', { text: draft.requirements }));
@@ -142,6 +169,10 @@ function renderResult({ session, draft, run, facts, capture_error }) {
   if (facts?.budget && facts.raw_observation_count) {
     const budget = facts.budget;
     panel.append(el('p', { text: `按页面展示价统计，${budget.max_price} 元及以内 ${budget.at_or_below} 条，超预算 ${budget.above} 条，缺可比价格 ${budget.unavailable} 条。` }));
+  }
+  if (facts?.selection_exclusions?.length) {
+    panel.append(el('p', { class: 'hint',
+      text: `有 ${facts.selection_exclusions.length} 条观察的标题命中带电商品排除条件，原始记录已保留。` }));
   }
   for (const item of run.sites || []) {
     if (item.status !== 'done' && item.reason) {
@@ -188,8 +219,38 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
   const { session, draft } = payload;
   clearNode(panel);
   if (session.state === 'plan_confirmed') { renderResult(payload); return; }
+  if (session.state === 'questioning' && payload.question) {
+    showStage(1, '本轮访谈');
+    panel.append(el('p', { text: payload.question.question }), el('p', { class: 'hint', text: payload.question.why_now }),
+      action('跳过，先看草案', async () => render(await request(endpoint, { action: 'skip', expectedVersion: session.version }))));
+    return;
+  }
   if (!['requirements_ready', 'plan_draft'].includes(session.state)) {
     step.textContent = '请回到对话继续';
+    return;
+  }
+  if (draft.interview_stopped || !draft.requirements) {
+    showStage(2, '选品草案');
+    const site = el('select', { 'aria-label': '目标站点' }, [
+      el('option', { value: '', text: '待核对' }), el('option', { value: 'taobao', text: '淘宝' }),
+      el('option', { value: 'tiktok_shop', text: 'TikTok Shop' }), el('option', { value: 'amazon', text: '亚马逊' }),
+      el('option', { value: 'ozon', text: 'Ozon' }),
+    ]);
+    site.value = session.target_site || '';
+    const queries = el('textarea', { 'aria-label': '草案搜索词', rows: 3 });
+    queries.value = draft.queries.join('\n');
+    panel.append(el('ul', {}, draft.unknown.map((item) => el('li', { text: item }))),
+      el('label', {}, ['目标站点', site]), el('label', {}, ['搜索词（每行一个）', queries]),
+      action('保存草案', async () => render(await request(endpoint, { action: 'scope', expectedVersion: session.version,
+        targetSite: site.value, queries: queries.value.split(/\r?\n/) }))),
+      session.mode === 'agent_assisted' && draft.queries.length &&
+        (session.target_site === 'taobao' || (!session.target_site && !session.target_site_required))
+        ? action('确认已保存的计划', async () => {
+          if (site.value !== (session.target_site || '') || queries.value !== draft.queries.join('\n')) throw new Error('请先保存改动。');
+          await request(endpoint, { action: 'confirm', expectedVersion: session.version });
+          render(await request(endpoint));
+        }) : null,
+      el('a', { href: '/#checklists', text: '打开选品核对清单' }));
     return;
   }
   const needsPreview = showRequirements || session.state === 'requirements_ready';
@@ -222,13 +283,34 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
     return;
   }
   panel.append(el('h3', { text: '本次选品目标' }), el('p', { text: draft.requirements_summary || draft.requirements }));
+  const context = session.selection_context;
+  if (context) {
+    const settings = el('details', { open: true }, [
+      el('summary', { text: '本轮选品设置' }),
+      ...context.preferences.map((p) => el('p', { text: `${p.kind === 'exclude' ? '排除' : '优先'} · ${p.text}` })),
+      el('p', { text: context.instruction || '本轮未纳入自定义指令。' }),
+      context.conflict_note ? el('p', { class: 'hint', text: context.conflict_note }) : null,
+      draft.selection_summary ? el('p', { class: 'hint', text: `助手理解：${draft.selection_summary}` }) : null,
+      action('调整设置并重新生成', async () => {
+        sessionId = null;
+        endpoint = null;
+        const url = new URL(location.href);
+        url.searchParams.delete('session');
+        history.replaceState(null, '', url);
+        clearNode(panel);
+        showStage(1, '调整选品设置');
+        renderIntake(panel, draft.requirements);
+      }),
+    ]);
+    panel.append(settings);
+  }
   if (draft.max_price != null) panel.append(el('p', { class: 'hint', text: `预算上限 ${draft.max_price} 元，用于结果统计。` }));
   if (draft.requirements_changed) panel.append(el('p', { class: 'hint', text: '需求已更新。请确认下方的原搜索词是否仍然合适。' }));
   const input = el('textarea', { id: 'guided-queries', rows: 3, maxlength: 2025 });
   input.value = editedQueries ?? draft.queries.join('\n');
   if (draft.local_fallback) {
     panel.append(el('p', { class: 'guide-outcome', dataset: { state: 'partial' },
-      text: 'Codex 未能及时返回，以下是本机草案。采集后需要核对价格、规格和需求证据。' }));
+      text: '以下是本机草案。自定义指令和语义偏好尚未由 AI 应用，请先核对并调整搜索词。' }));
   }
   panel.append(el('h3', { text: '推荐优先看的商品' }));
   const recommendations = draft.recommendations || [];
@@ -356,7 +438,7 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
     el('div', { class: 'inline-actions guide-capture-actions' }, [back, start, refresh, choices.length ? selectionStatus : null]), notice);
 }
 
-function renderIntake(target) {
+function renderIntake(target, initialRequirements) {
   const status = el('p', { class: 'hint assistant-intake-status', role: 'status' });
   const goal = el('textarea', { id: 'assistant-intake', rows: 4, maxlength: 500,
     placeholder: '例如：我想买 20 元以内的文具，优先考虑笔记本和中性笔。' });
@@ -364,6 +446,7 @@ function renderIntake(target) {
   let stored;
   try { stored = JSON.parse(localStorage.getItem(key) || 'null'); }
   catch { stored = null; }
+  if (initialRequirements != null) stored = { requirements: initialRequirements };
   goal.value = stored?.requirements || '';
   status.textContent = stored?.message || '';
   const save = (draft) => {
@@ -374,6 +457,12 @@ function renderIntake(target) {
     save({ requirements: goal.value });
     status.textContent = '';
   });
+  const selectionSettings = el('section');
+  const readSelectionOverrides = selectionOverrides(selectionSettings, request, request);
+  const purpose = el('select', { 'aria-label': '选品目的' }, [
+    el('option', { value: '', text: '自动识别' }), el('option', { value: 'buy', text: '购买自用' }),
+    el('option', { value: 'sell', text: '找销售机会' }), el('option', { value: 'source', text: '找货源' }),
+  ]);
   const next = action('下一步：生成选品建议', async () => {
     const requirements = goal.value.trim();
     if (!requirements) {
@@ -388,7 +477,9 @@ function renderIntake(target) {
     goal.readOnly = true;
     try {
       if (!stored?.id) save({ id: crypto.randomUUID(), requirements });
-      let job = stored.started ? null : await request('/api/assistant-guide', { jobId: stored.id, requirements });
+      let job = stored.started ? null : await request('/api/assistant-guide', {
+        jobId: stored.id, requirements, purpose: purpose.value, selectionOverrides: await readSelectionOverrides(),
+      });
       if (job && !job.id) throw new Error('请重启选品台服务，加载最新的任务恢复接口。');
       if (job) {
         goal.value = job.requirements;
@@ -409,8 +500,29 @@ function renderIntake(target) {
         throw new Error(job.message);
       }
       const result = job.result;
+      if (Array.isArray(result.decision_options)) {
+        save({ requirements: goal.value });
+        const link = (title, gap = '', next = '') => {
+          const params = new URLSearchParams({ direction: title, platform: result.platform, market: result.market, gap, next });
+          return `/?${params}#checklists`;
+        };
+        showStage(2, result.purpose === 'source' ? '找货源核对' : '销售机会清单');
+        target.replaceChildren(
+          el('p', { class: 'hint', text: result.localFallback
+            ? '当前先展示本机草案。目标市场需求和供应条件仍待验证。'
+            : '先选一个方向核对。目标市场需求和供应条件仍待验证。' }),
+          ...result.decision_options.map((row) => el('section', { class: 'card' }, [
+            el('h3', { text: row.name }), el('p', { text: row.reason }), el('p', { text: row.check }),
+            el('a', { href: link(row.name, row.reason, row.check), text: '核对这个方向' }),
+          ])),
+          el('a', { href: link(requirements.slice(0, 160)), text: '直接打开核对清单' }),
+          action('修改需求', async () => { clearNode(target); renderIntake(target, requirements); }),
+        );
+        return;
+      }
       save({ requirements: goal.value, resultSession: result.session.session_id });
       setSession(result.session.session_id);
+      void loadAssistantHistory();
       const url = new URL(location.href);
       url.searchParams.set('session', sessionId);
       history.pushState(null, '', url);
@@ -433,13 +545,14 @@ function renderIntake(target) {
     controls.append(el('a', { href: `/assistant.html?session=${encodeURIComponent(stored.resultSession)}`, text: '查看上次生成的建议' }));
   }
   target.append(el('label', { for: 'assistant-intake', text: target === panel ? '这次的选品需求' : '下一个商品的需求' }),
-    goal, controls, status,
+    goal, el('label', {}, ['选品目的（可选）', purpose]), selectionSettings, controls, status,
     el('p', { class: 'hint' }, [el('a', { href: '/#retail-research', text: '已有搜索词？直接查国内商品' })]));
   if (stored?.id) next.click();
   return goal;
 }
 
 async function init() {
+  void loadAssistantHistory();
   if (!sessionId) {
     showStage(1, '说一句你想找什么');
     renderIntake(panel);
