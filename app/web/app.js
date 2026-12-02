@@ -8,6 +8,9 @@ import { renderSelectionProfile } from './lib/selection-profile.js';
 import { renderChecklists, counterexampleEditor } from './lib/checklists.js';
 
 const $ = (id) => document.getElementById(id);
+/** 从 :root 读取设计 token，供 ECharts 图色使用（fallback 为规范色值）。 */
+const cssVar = (name, fallback) =>
+  getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
 let counterView = false;
 let pollTimer = null;
 let badgeTimer = null;
@@ -291,9 +294,9 @@ async function loadFacts(batchId) {
   showProductChart(queries, (query) => selectEvidence(query));
   if (facts.budget && facts.raw_observation_count) {
     const groups = [
-      { key: 'at_or_below', label: '预算内', color: '#1677ff' },
-      { key: 'above', label: '超预算', color: '#fa8c16' },
-      { key: 'unavailable', label: '无可比价格', color: '#8c8c8c' },
+      { key: 'at_or_below', label: '预算内', color: cssVar('--color-primary-600', '#4153B0') },
+      { key: 'above', label: '超预算', color: cssVar('--color-primary-400', '#7B8AD3') },
+      { key: 'unavailable', label: '无可比价格', color: cssVar('--border-control', '#8F8F87') },
     ].map((group) => ({ ...group, value: facts.budget[group.key] }));
     showResultChart('预算分布', `本轮预算上限 ¥${facts.budget.max_price}。按页面展示价统计观察条数。`, groups,
       ({ key, label }) => selectEvidence(null, key, label));
@@ -376,11 +379,26 @@ function showWorkspace(view, updateUrl = true) {
     };
     void renderSelectionProfile($('selection-profile'), profileRequest, profileRequest);
   }
+  const isProfile = view === 'profile';
+  const isWorkbenchView = !isConfig && !isProfile;
   $('panel-config').hidden = !isConfig;
   $('panel-workbench').hidden = isConfig;
+  // config / profile 视图隐藏整列侧栏（配合 CSS :has 单列化）
+  document.querySelector('.workspace-nav').hidden = isConfig || isProfile;
+
+  // L0 四项互斥：全页 .tabs [aria-current='page'] 恰好 1 个。
+  // 个人中心由 profile-nav 承载 page-current（视觉弱化）；工作台 tab 保留 .active 表示所在面板。
+  // #return-to-assistant 是跨页链接，始终不设 page-current。
+  $('tab-workbench').classList.toggle('active', !isConfig);
+  if (isWorkbenchView) $('tab-workbench').setAttribute('aria-current', 'page');
+  else $('tab-workbench').removeAttribute('aria-current');
   $('tab-config').classList.toggle('active', isConfig);
   if (isConfig) $('tab-config').setAttribute('aria-current', 'page');
   else $('tab-config').removeAttribute('aria-current');
+  const profileLink = document.querySelector('.profile-nav[data-workspace-link="profile"]');
+  if (isProfile) profileLink?.setAttribute('aria-current', 'page');
+  else profileLink?.removeAttribute('aria-current');
+
   const isDomestic = Object.hasOwn(domesticPlatforms, view);
   const isCrossBorder = Object.hasOwn(crossBorderPlatforms, view);
   const showTaobaoSearch = view === 'taobao' || view === 'retail-research';
@@ -399,8 +417,9 @@ function showWorkspace(view, updateUrl = true) {
   $('retail-import-form').elements.platform.disabled = isDomestic;
   if (previous !== view) resetWorkbookPreview();
   $('linkfox-report-title').textContent = isCrossBorder ? `${workspaceTitles[view]} · LinkFox 报告` : 'LinkFox 选品与货源报告';
-  for (const link of document.querySelectorAll('.workspace-nav [data-workspace-link], .profile-nav[data-workspace-link]')) {
-    if (link.dataset.workspaceLink === view) link.setAttribute('aria-current', 'page');
+  // L1 侧栏：仅工作台视图设置，语义降为 location，与 L0 的 page 区分
+  for (const link of document.querySelectorAll('.workspace-nav [data-workspace-link]')) {
+    if (isWorkbenchView && link.dataset.workspaceLink === view) link.setAttribute('aria-current', 'location');
     else link.removeAttribute('aria-current');
   }
   if (view === 'retail-research' || isDomestic) void loadRetailView(showTaobaoSearch);

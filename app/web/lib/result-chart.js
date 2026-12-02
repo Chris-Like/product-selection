@@ -2,6 +2,10 @@ import { el } from './render.js';
 
 let library;
 
+/** 从 :root 读取设计 token，避免图表色值与 CSS 再次脱节；fallback 为规范色值。 */
+const cssVar = (name, fallback) =>
+  getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+
 function loadLibrary() {
   library ||= new Promise((resolve, reject) => {
     const script = el('script', { src: '/vendor/echarts.min.js' });
@@ -32,14 +36,19 @@ export function createResultChart(container) {
         });
       }
       chart.resize();
+      // 轴/网格/标签/默认柱色统一读 CSS token（Phase 1 v2 §8 第 3 条）
+      const axisLabel = cssVar('--text-secondary', '#52524D');
+      const gridLine = cssVar('--border-subtle', '#E7E7E1');
+      const tickLabel = cssVar('--text-primary', '#1D1F1C');
+      const defaultBar = cssVar('--color-primary-600', '#4153B0');
       chart.setOption({
         animation: false,
         grid: { left: 106, right: 40, top: 6, bottom: 32 },
-        xAxis: { type: 'value', minInterval: 1, axisLabel: { color: '#595959' }, splitLine: { lineStyle: { color: '#f0f0f0' } } },
+        xAxis: { type: 'value', minInterval: 1, axisLabel: { color: axisLabel }, splitLine: { lineStyle: { color: gridLine } } },
         yAxis: { type: 'category', inverse: true, data: entries.map(({ label }) => label),
-          axisLabel: { color: '#262626', width: 90, overflow: 'truncate' }, axisLine: { show: false }, axisTick: { show: false } },
-        series: [{ type: 'bar', barMaxWidth: 22, label: { show: true, position: 'right', color: '#262626' },
-          data: entries.map(({ value, color }) => ({ value, itemStyle: { color: color || '#1677ff', borderRadius: [0, 4, 4, 0] } })) }],
+          axisLabel: { color: tickLabel, width: 90, overflow: 'truncate' }, axisLine: { show: false }, axisTick: { show: false } },
+        series: [{ type: 'bar', barMaxWidth: 22, label: { show: true, position: 'right', color: tickLabel },
+          data: entries.map(({ value, color }) => ({ value, itemStyle: { color: color || defaultBar, borderRadius: [0, 4, 4, 0] } })) }],
       });
     } catch {
       container.classList.add('chart-unavailable');
