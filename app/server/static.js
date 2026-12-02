@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const chartBundle = fileURLToPath(new URL('../../node_modules/echarts/dist/echarts.min.js', import.meta.url));
+const pagePolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
 
 const MIME = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -25,7 +26,9 @@ export async function serveStatic(webDir, pathname, res) {
   }
   try {
     const buf = await fs.readFile(pathname === '/vendor/echarts.min.js' ? chartBundle : target);
-    res.writeHead(200, { 'content-type': MIME[path.extname(target)] || 'application/octet-stream' });
+    const extension = path.extname(target);
+    res.writeHead(200, { 'content-type': MIME[extension] || 'application/octet-stream',
+      ...(extension === '.html' && { 'content-security-policy': pagePolicy }) });
     res.end(buf);
   } catch {
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });

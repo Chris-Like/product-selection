@@ -154,6 +154,16 @@ export function createCollector(ctx) {
   /** 双触发唯一入口：页面按钮与 Skill 脚本都调这里；每点一次生成一条采集记录。 */
   async function run(command = {}) {
     if (running) return failure('CAPTURE_RUNNING');
+    running = true;
+    stopRequested = false;
+    try {
+      return await runReserved(command);
+    } finally {
+      running = false;
+    }
+  }
+
+  async function runReserved(command) {
     const batchId = command.batchId || `batch:${Date.now()}`;
     const startedAt = new Date().toISOString();
     const writeRun = (patch) => repos.RunRepository.upsert({
@@ -209,8 +219,6 @@ export function createCollector(ctx) {
     }
 
     const runtime = await readRuntime(paths);
-    running = true;
-    stopRequested = false;
     const pending = jobs.map((job) => ({ ...label(job), status: 'pending' }));
     await repos.TaskRepository.set({
       state: 'running', batch_id: batchId, started_at: startedAt, ended_at: null,
@@ -258,7 +266,6 @@ export function createCollector(ctx) {
     const stored = results.reduce((n, r) => n + (Number(r.stored) || 0), 0);
     await repos.TaskRepository.set({ state, ended_at: endedAt, sites: results, message });
     await writeRun({ state, ended_at: endedAt, sites: results, stored, message });
-    running = false;
     return ok({ state, batchId, results, stored });
   }
 

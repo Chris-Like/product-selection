@@ -70,13 +70,33 @@ export async function renderChecklists(container, request, write, seed = {}) {
         href: `/?report=${encodeURIComponent(record.report.id)}#${({ tiktok_shop: 'tiktok_shop', amazon: 'amazon', ozon: 'ozon' })[record.report.platform] || 'retail-research'}`,
         text: '打开已关联报告',
       });
+      const evidenceLabel = record.demand === 'target_market_signal'
+        ? record.report?.sales_signal ? '目标站点供给及有口径的成交线索' : '目标站点供给线索'
+        : record.report?.scope === 'reference' ? '规格与找货参考' : '尚未关联可核对的报告';
+      const nextHint = record.demand === 'target_market_signal'
+        ? '核对同规格竞品、用户使用场景和替代品，记录会推翻这个方向的证据。'
+        : '先在目标站点找可核对的商品或用户需求，再核对同规格货源。';
+      const handoff = el('section', { class: 'card checklist-summary', 'aria-label': '试单前核对' }, [
+        el('h2', { text: '试单前核对' }),
+        el('dl', {}, [
+          el('dt', { text: '现有依据' }), el('dd', { text: evidenceLabel }),
+          el('dt', { text: '下一步验证' }), el('dd', { text: record.fields?.next_action || '待填写' }),
+          el('dt', { text: '停止条件' }), el('dd', { text: record.fields?.stop_condition || '待填写' }),
+          el('dt', { text: '我的决定' }), el('dd', { text: decisions[record.decision] || '尚未决定' }),
+        ]),
+        !record.fields?.next_action ? el('button', { type: 'button', class: 'ghost', text: '填入下一步核对建议', onclick: () => {
+          if (!fields.next_action.input.value.trim()) fields.next_action.input.value = nextHint;
+          fields.next_action.input.focus();
+        } }) : null,
+        ...(reportLink ? [reportLink] : []),
+      ]);
       editor.replaceChildren(
+        handoff,
         el('h2', { text: '机会清单' }),
         el('div', { class: 'professional-plan-form' }, [title.label, el('label', {}, ['目标平台', platform]), market.label,
           ...Object.keys(opportunities).map((key) => fields[key].label)]),
         el('h2', { text: '证据清单' }), summary,
         el('div', { class: 'professional-plan-form' }, [el('label', {}, ['关联调研报告', report]), source.label]),
-        ...(reportLink ? [reportLink] : []),
         el('h2', { text: '决策记录' }),
         el('p', { class: 'hint', text: '缺项保持待核对。填写金额时附币种或单位。' }),
         el('div', { class: 'professional-plan-form' }, [

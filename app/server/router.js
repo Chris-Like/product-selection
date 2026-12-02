@@ -103,6 +103,7 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       }
       if (req.method === 'GET' && p === '/api/assistant-host/fastmoss') return reply(res, await runtime.fastMossStatus());
       if (p === '/api/assistant-guide') {
+        if (req.method === 'POST' && body.action === 'cancel') return reply(res, runtime.cancelAssistantJob(body.jobId));
         if (req.method === 'POST') return reply(res, runtime.startAssistantJob(body));
         if (req.method === 'GET') return reply(res, runtime.assistantJob(u.searchParams.get('job')));
       }

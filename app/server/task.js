@@ -61,8 +61,11 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   const alliance = createTaobaoAlliance();
   const assistantJobs = new Map();
   let activeAssistantJob;
+  let activeAssistantController;
+  const captureCommands = new Set(['CAPTURE_RUN', 'ASSISTANT_CAPTURE', 'WORKBENCH_CAPTURE']);
+  let activeCapture;
 
-  async function generateAssistantPlan(text, overrides, purpose) {
+  async function generateAssistantPlan(text, overrides, purpose, signal, markSaving) {
     if (await services.analysis.getMode() !== 'agent_assisted') {
       return err('PERMISSION_DENIED', '请在基础配置中开启 Agent 协作。', '开启后回到助手点击下一步');
     }
@@ -70,6 +73,8 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       return err('PERMISSION_DENIED', '网页内生成目前支持 Codex。请在基础配置选择 Codex。', '切换后回到助手点击下一步');
     }
     const controller = new AbortController();
+    if (signal.aborted) return err('STALE_WRITE', '已取消生成', '可以修改需求后重试');
+    let onCancel;
     const profile = await profiles.read();
     if (!profile.ok) return profile;
     if (overrides?.expectedVersion != null && overrides.expectedVersion !== profile.data.version) {
@@ -81,17 +86,25 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     let localFallback = false;
     try {
       guidance = await Promise.race([
-        generateSelection(text, { signal: controller.signal, selectionContext: context, purpose }),
+        generateSelection(text, { signal: AbortSignal.any([controller.signal, signal]), selectionContext: context, purpose }),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Codex timeout')), 12_000); }),
+        new Promise((_, reject) => {
+          onCancel = () => reject(new Error('cancelled'));
+          signal.addEventListener('abort', onCancel, { once: true });
+        }),
       ]);
     } catch {
+      if (signal.aborted) return err('STALE_WRITE', '已取消生成', '可以修改需求后重试');
       controller.abort();
       guidance = localAssistantGuidance(text);
       localFallback = true;
       if (!guidance.queries.length && purpose === 'buy') return err('STORAGE_FAILED', '暂未识别到商品名，请补充具体商品后重试。', '例如：20 元以内的 A5 笔记本');
     } finally {
       clearTimeout(timer);
+      if (onCancel) signal.removeEventListener('abort', onCancel);
     }
+    if (signal.aborted) return err('STALE_WRITE', '已取消生成', '可以修改需求后重试');
+    markSaving();
     const suggestions = guidance.preference_suggestion;
     if (!localFallback && typeof suggestions?.evidence === 'string' && suggestions.evidence.trim().length >= 4 &&
       text.includes(suggestions.evidence.trim())) {
@@ -126,23 +139,30 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     const text = typeof input.requirements === 'string' ? input.requirements.trim() : '';
     if (!text || text.length > 500) return err('STORAGE_FAILED', '请填写 1 至 500 字的选品需求', '补充需求后再点下一步');
     if (!/^[a-f0-9-]{36}$/i.test(input.jobId || '')) return err('STORAGE_FAILED', '请刷新助手后再试', '生成任务缺少标识');
-    const existing = assistantJobs.get(input.jobId) || activeAssistantJob;
+    const existing = assistantJobs.get(input.jobId);
     if (existing) return ok(existing);
+    if (activeAssistantJob) return err('STALE_WRITE', '已有选品建议正在生成', '等待当前任务结束或取消后重试');
 
     const job = { id: input.jobId, requirements: text, state: 'running' };
     assistantJobs.set(job.id, job);
     activeAssistantJob = job;
+    const controller = new AbortController();
+    activeAssistantController = controller;
     if (assistantJobs.size > 20) assistantJobs.delete(assistantJobs.keys().next().value);
     const purpose = ['buy', 'sell', 'source'].includes(input.purpose) ? input.purpose
       : /找货源|供应商|进货|拿货/u.test(text) ? 'source'
         : /想卖|选品机会|销售机会|做.{0,30}(?:市[场場]|美国站|TikTok|电商|生意)|想做.{0,10}(?:TikTok|亚马逊|Ozon)/iu.test(text) ? 'sell' : 'buy';
-    void generateAssistantPlan(text, input.selectionOverrides, purpose).then((result) => {
+    void generateAssistantPlan(text, input.selectionOverrides, purpose, controller.signal, () => { job.saving = true; }).then((result) => {
+      if (job.state === 'cancelled') return;
       if (result.ok) { job.state = 'done'; job.result = result.data; }
       else { job.state = 'failed'; job.message = result.message; }
     }).catch(() => {
+      if (job.state === 'cancelled') return;
       job.state = 'failed';
       job.message = '生成建议失败，请重试。';
-    }).finally(() => { activeAssistantJob = null; });
+    }).finally(() => {
+      if (activeAssistantJob === job) { activeAssistantJob = null; activeAssistantController = null; }
+    });
     return ok(job);
   }
 
@@ -252,6 +272,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       const savedPlan = c.batchId ? (await repos.AnalysisRepository.get(`plan:${c.batchId}`)).data : null;
       const plan = c.plan || savedPlan || null;
       const units = plan?.units || [];
+      if (activeCapture?.stopRequested) return err('CAPTURE_RUNNING', '已取消等待中的采集', '需要采集时重新提交');
       const result = await collector.run({
         ...c,
         plan,
@@ -301,7 +322,11 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       }
       return handlers.CAPTURE_RUN({ batchId: `batch:${c.commandId}`, plan: current?.plan });
     },
-    CAPTURE_STOP: () => ok({ stopped: collector.stop() }),
+    CAPTURE_STOP: () => {
+      const stopped = collector.stop();
+      if (activeCapture) activeCapture.stopRequested = true;
+      return ok({ stopped: stopped || Boolean(activeCapture) });
+    },
     MARKER_SET: (c) => services.marker.setMarker(c),
     MARKER_IMPORT: (c) => services.marker.importList(c),
     DECISION_STATE: (c) => services.decision.setState(c),
@@ -339,7 +364,17 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     if (!command.type || !Object.hasOwn(handlers, command.type)) {
       return Promise.resolve(err('STORAGE_FAILED', '未知的操作类型', '刷新页面后再试，或检查请求参数'));
     }
-    return bus.execute(command);
+    if (!captureCommands.has(command.type)) return bus.execute(command);
+    if (activeCapture) {
+      if (activeCapture.commandId === command.commandId && activeCapture.type === command.type) return activeCapture.result;
+      return Promise.resolve(err('CAPTURE_RUNNING', '已有采集请求正在准备或执行', '到采集进度查看当前轮；结束后可重新提交'));
+    }
+    const reservation = { commandId: command.commandId, type: command.type, stopRequested: false };
+    activeCapture = reservation;
+    reservation.result = bus.execute(command).finally(() => {
+      if (activeCapture === reservation) activeCapture = undefined;
+    });
+    return reservation.result;
   }
 
   async function state() {
@@ -363,6 +398,15 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   }
 
   return Object.freeze({
+    cancelAssistantJob: (id) => {
+      const job = assistantJobs.get(id);
+      if (!job) return err('STORAGE_FAILED', '找不到生成任务', '重新提交需求');
+    if (activeAssistantJob === job && job.state === 'running' && !job.saving) {
+        job.state = 'cancelled';
+        activeAssistantController.abort();
+      }
+      return ok(job);
+    },
     decisionChecklists: checklists.list,
     counterexample: services.analysis.counterexample,
     selectionProfile: profiles.read,
@@ -484,7 +528,12 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     },
     assistantReadiness: async () => ok(await assistantReadiness()),
     stopCapture: handlers.CAPTURE_STOP,
-    submit, state, sites: () => repos.SiteRepository.list(false),
+    submit, state, sites: async () => {
+      const result = await repos.SiteRepository.list(false);
+      if (!result.ok) return result;
+      return ok(await Promise.all(result.data.map(async (site) => site.auth_status === 'logging_in'
+        ? { ...site, auth_status: (await collector.auth.status(site.site_id)).status } : site)));
+    },
     results: async (filters) => {
       const latestRun = (await repos.RunRepository.latest()).data;
       let batchId = filters.batchId || 'latest';

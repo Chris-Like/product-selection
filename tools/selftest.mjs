@@ -161,7 +161,7 @@ check('⑬ 工程内不引用归档目录、无 MV3 残留', () => {
 check('⑭ 两个 tab 与轮次切换结构齐备', () => {
   const html = read('app/web/index.html');
   const js = read('app/web/app.js');
-  const need = ['role="tablist"', 'id="tab-config"', 'id="tab-workbench"', 'id="run-strip"', 'id="runs-panel"', 'id="scope-select"'];
+  const need = ['aria-label="选品台导航"', 'id="tab-config"', 'id="tab-workbench"', 'id="run-strip"', 'id="runs-panel"', 'id="scope-select"'];
   const miss = need.filter((k) => !html.includes(k));
   if (miss.length) return `缺 ${miss.join(', ')}`;
   if (!js.includes('currentScope') || !js.includes("q.set('batchId'")) return '页面缺少轮次切换逻辑';

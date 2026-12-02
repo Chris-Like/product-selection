@@ -214,10 +214,10 @@ await safe('TC-N10', '反锚定：临时关闭优先可达、复位恢复默认'
   };
 });
 
-await safe('TC-N16', '两个 tab / 状态条跨 tab 常驻 / 不销毁表单', async () => {
+await safe('TC-N16', '工作台与配置导航、常驻状态和表单结构', async () => {
   const html = read('app/web/index.html');
   const js = read('app/web/app.js');
-  const need = ['role="tablist"', 'id="tab-config"', 'id="tab-workbench"', 'id="run-strip"', 'id="runs-panel"'];
+  const need = ['aria-label="选品台导航"', 'id="tab-config"', 'id="tab-workbench"', 'id="run-strip"', 'id="runs-panel"'];
   const miss = need.filter((k) => !html.includes(k));
   const keys = /key === '1'|key === '2'|ArrowLeft|ArrowRight/.test(js);
   const noThree = !/panel-capture|panel-results/.test(html);
@@ -370,6 +370,30 @@ await safe('TC-N64', '缺费用只记录，丢弃未支持的利润字段', asyn
   return { pass: saved.ok && saved.data.fields.quote === '10 CNY/件' && saved.data.fields.platform_fee === '' &&
     !Object.hasOwn(saved.data.fields, 'profit') && !Object.hasOwn(saved.data.fields, 'total_cost'),
   evidence: '保存报价，缺少的平台费用保持空值，利润和成本合计字段未入库。' };
+});
+
+await safe('TC-N65', '采集入口互斥，不同命令请求不排队', async () => {
+  await rt.submit({ type: 'SITE_TOGGLE', siteId: 'taobao', enabled: false });
+  const before = (await rt.runs()).data.length;
+  const first = { type: 'CAPTURE_RUN', batchId: 'fixture-admitted', commandId: 'fixture-capture-a' };
+  const primary = rt.submit(first);
+  const duplicate = rt.submit(first);
+  const rejected = await rt.submit({ type: 'WORKBENCH_CAPTURE', commandId: 'fixture-capture-b' });
+  const results = await Promise.all([primary, duplicate]);
+  const runs = (await rt.runs()).data;
+  return { pass: rejected.code === 'CAPTURE_RUNNING' && results[0] === results[1] && runs.length === before + 1 &&
+    runs.some((run) => run.batch_id === first.batchId),
+  evidence: '同一命令共享结果，另一入口直接拒绝，真实仓储只新增一轮。' };
+});
+
+await safe('TC-N66', '等待预检时也能停止', async () => {
+  const before = (await rt.runs()).data.length;
+  const attempt = rt.submit({ type: 'CAPTURE_RUN', batchId: 'fixture-stopped-before-preflight' });
+  const stopped = rt.stopCapture();
+  const result = await attempt;
+  const after = (await rt.runs()).data.length;
+  return { pass: stopped.data.stopped && !result.ok && after === before && !rt.stopCapture().data.stopped,
+    evidence: '停止发生在采集器启动前，未创建轮次，预约释放后无需再停止。' };
 });
 
 /* ---------- 汇总 ---------- */

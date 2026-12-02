@@ -11,10 +11,8 @@
     <nav class="tabs assistant-nav" aria-label="选品台导航">
       <span class="app-brand"><span aria-hidden="true" class="app-mark"></span>选品台</span>
       <a id="return-to-assistant" class="tab" href="/assistant.html">智能选品助手</a>
-      <div class="workbench-tabs" role="tablist" aria-label="工作台页面">
-        <button id="tab-workbench" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="panel-workbench">专业工作台 <span id="tab-badge" class="badge hidden"></span></button>
-        <button id="tab-config" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-config">基础配置</button>
-      </div>
+      <a id="tab-workbench" class="tab" href="#tasks">专业工作台 <span id="tab-badge" class="badge hidden"></span></a>
+      <a id="tab-config" class="tab" href="#config">基础配置</a>
       <a class="tab profile-nav" href="#profile" data-workspace-link="profile">个人中心</a>
     </nav>
   </header>
@@ -41,7 +39,6 @@
       <span class="workspace-nav-label">其他</span>
       <a href="#retail-research" data-workspace-link="retail-research">国内导入记录</a>
       <a href="#linkfox-research" data-workspace-link="linkfox-research">全部 LinkFox 报告</a>
-      <a href="#config" data-workspace-link="config">基础配置</a>
     </nav>
     <div class="workspace-content">
     <div class="page-heading">
@@ -52,7 +49,7 @@
         <span id="result-chip" class="state-chip">0 条</span>
       </div>
     </div>
-    <section id="panel-config" class="panel" role="tabpanel" aria-labelledby="tab-config" hidden>
+    <section id="panel-config" class="panel" aria-labelledby="tab-config" hidden>
       <div id="config" class="card">
         <h2>国内平台登录</h2>
         <p class="hint">在打开的平台页面登录或扫码。各平台的登录态分别保存在本机。</p>
@@ -98,16 +95,12 @@
         <div class="inline-actions">
           <button id="btn-undo" class="ghost">撤销</button>
           <button id="btn-restore" class="ghost">恢复</button>
-          <button id="btn-clear" class="ghost danger">清空</button>
-          <span id="clear-confirm" class="hidden">
-            确定清空本机能采到的业务数据？<button id="btn-clear-yes" class="danger">确定清空</button>
-            <button id="btn-clear-no" class="ghost">取消</button>
-          </span>
+          <button id="btn-clear" class="ghost danger" type="button" aria-haspopup="dialog">清空</button>
         </div>
       </section>
     </section>
 
-    <section id="panel-workbench" class="panel" role="tabpanel" aria-labelledby="tab-workbench">
+    <section id="panel-workbench" class="panel" aria-labelledby="tab-workbench">
       <section id="selection-profile" class="card" data-workspace-view="profile" hidden></section>
       <section id="decision-checklists" class="card" data-workspace-view="checklists" hidden></section>
       <section id="tasks" data-workspace-view="tasks">
@@ -201,6 +194,8 @@
           <span id="evidence-status" role="status"></span>
           <button id="btn-clear-evidence" class="ghost" type="button">返回全部明细</button>
         </div>
+        <h2 id="result-table-title" tabindex="-1">商品明细表</h2>
+        <p id="result-page-status" class="footnote" role="status"></p>
         <div id="result-list" class="list"></div>
         <nav id="result-pagination" class="result-pagination" aria-label="商品明细分页" hidden></nav>
       </div>
@@ -261,11 +256,22 @@
     </div>
   </main>
 
+  <dialog id="clear-confirm" role="alertdialog" aria-labelledby="clear-title" aria-describedby="clear-description">
+    <h2 id="clear-title">确认清空业务数据</h2>
+    <p id="clear-description">此操作会清空本机的采集业务数据。请确认后继续。</p>
+    <p id="clear-error" role="alert"></p>
+    <div class="inline-actions">
+      <button id="btn-clear-no" type="button" class="ghost">取消</button>
+      <button id="btn-clear-yes" type="button" class="danger">确定清空</button>
+    </div>
+  </dialog>
   <dialog id="product-detail" class="product-drawer" aria-labelledby="product-detail-title">
-    <header><h2 id="product-detail-title">商品详情</h2><form method="dialog"><button class="ghost" autofocus>关闭</button></form></header>
+    <header><h2 id="product-detail-title" tabindex="-1">商品详情</h2><form method="dialog"><button class="ghost">关闭</button></form></header>
     <div id="product-detail-body"></div>
   </dialog>
-  <div id="toast" class="toast" aria-live="polite"></div>
+  <div id="toast" class="toast"><span id="toast-status" role="status"></span><span id="toast-error" role="alert"></span>
+    <button id="toast-close" type="button" class="ghost" aria-label="关闭提示">关闭</button>
+  </div>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

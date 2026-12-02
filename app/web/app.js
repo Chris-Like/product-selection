@@ -72,16 +72,20 @@ async function projectData(path, body) {
 }
 
 let toastTimer;
-function toast(text) {
+function toast(text, { error = false } = {}) {
   const n = $('toast');
-  n.textContent = String(text || '');
+  $('toast-status').textContent = '';
+  $('toast-error').textContent = '';
   n.classList.add('show');
+  $(error ? 'toast-error' : 'toast-status').textContent = String(text || '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => n.classList.remove('show'), 5000);
+  if (!error && String(text || '').length < 80) toastTimer = setTimeout(() => {
+    if (!n.contains(document.activeElement)) n.classList.remove('show');
+  }, 5000);
 }
 function report(r, okText) {
   if (!r) return;
-  if (r.ok === false) toast(`${r.message || '这一步没走通'} · ${r.hint || ''}`);
+  if (r.ok === false) toast([r.message || '这一步没走通', r.hint].filter(Boolean).join(' · '), { error: true });
   else if (okText) toast(okText);
   else if (r.message) toast(r.message);
 }
@@ -375,9 +379,8 @@ function showWorkspace(view, updateUrl = true) {
   $('panel-config').hidden = !isConfig;
   $('panel-workbench').hidden = isConfig;
   $('tab-config').classList.toggle('active', isConfig);
-  $('tab-workbench').classList.toggle('active', !isConfig);
-  $('tab-config').setAttribute('aria-selected', String(isConfig));
-  $('tab-workbench').setAttribute('aria-selected', String(!isConfig));
+  if (isConfig) $('tab-config').setAttribute('aria-current', 'page');
+  else $('tab-config').removeAttribute('aria-current');
   const isDomestic = Object.hasOwn(domesticPlatforms, view);
   const isCrossBorder = Object.hasOwn(crossBorderPlatforms, view);
   const showTaobaoSearch = view === 'taobao' || view === 'retail-research';
@@ -396,7 +399,7 @@ function showWorkspace(view, updateUrl = true) {
   $('retail-import-form').elements.platform.disabled = isDomestic;
   if (previous !== view) resetWorkbookPreview();
   $('linkfox-report-title').textContent = isCrossBorder ? `${workspaceTitles[view]} · LinkFox 报告` : 'LinkFox 选品与货源报告';
-  for (const link of document.querySelectorAll('[data-workspace-link]')) {
+  for (const link of document.querySelectorAll('.workspace-nav [data-workspace-link], .profile-nav[data-workspace-link]')) {
     if (link.dataset.workspaceLink === view) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
@@ -493,6 +496,7 @@ function startAuthPoll() {
   if (authPollTimer) return;
   let n = 0;
   authPollTimer = setInterval(async () => {
+    if (document.visibilityState !== 'visible') return;
     n += 1;
     const previous = authStatesCache;
     await loadState();
@@ -559,6 +563,7 @@ function stopPoll() {
 function startPoll() {
   if (pollTimer) return;
   pollTimer = setInterval(async () => {
+    if (document.visibilityState !== 'visible') return;
     const r = await api('/api/capture/status');
     if (r.ok) {
       renderProgress(r.data);
@@ -742,14 +747,14 @@ function renderResultTable() {
   const table = el('table');
   table.appendChild(el('thead', {}, [el('tr', {}, [
     el('th', { text: '商品' }), el('th', { text: '展示价', class: 'price-column' }),
-    el('th', { text: '来源' }), el('th', { text: '轮次' }), el('th', { text: '操作' }),
+    el('th', { text: '店铺 / 站点' }), el('th', { text: '轮次' }), el('th', { text: '操作' }),
   ])]));
   const tbody = el('tbody');
   for (const row of rows) {
     const s = row.snapshot;
     const isLead = Boolean(row.projection?.is_lead_marker);
     const tr = el('tr', {}, [
-      el('td', {}, [el('button', { class: 'product-link', text: s.title || '未取得商品标题', onclick: () => openProductDrawer(s) }),
+      el('td', {}, [el('button', { class: 'product-link', text: s.title || '未取得商品标题', onclick: (event) => openProductDrawer(s, event.currentTarget) }),
         isLead ? tag('领先标的', 'ok') : null]),
       renderCell('td', s.price ?? '未获取', { class: `price-column ${s.field_status?.price === '值异常' ? 'abnormal' : ''}` }),
       renderCell('td', s.shop_name || s.site_id || '未获取'),
@@ -778,15 +783,22 @@ function renderResultPagination() {
   const nav = $('result-pagination');
   clearNode(nav);
   nav.hidden = !resultRows.length;
-  if (nav.hidden) return;
+  if (nav.hidden) { $('result-page-status').textContent = ''; return; }
   const pageCount = Math.ceil(resultRows.length / resultPageSize);
   resultPage = Math.min(resultPage, pageCount);
   const first = (resultPage - 1) * resultPageSize + 1;
-  const range = el('span', { class: 'footnote', role: 'status', text: `第 ${first}–${Math.min(first + resultPageSize - 1, resultRows.length)} 条，共 ${resultRows.length} 条` });
+  const text = `第 ${resultPage} / ${pageCount} 页，显示第 ${first}–${Math.min(first + resultPageSize - 1, resultRows.length)} 条，共 ${resultRows.length} 条`;
+  $('result-page-status').textContent = text;
+  const range = el('span', { class: 'footnote', text });
+  const focusTable = () => {
+    const heading = $('result-table-title');
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: 'start' });
+  };
   const go = (page) => {
     resultPage = page;
     renderResultTable();
-    nav.querySelector('[aria-current="page"]')?.focus({ preventScroll: true });
+    focusTable();
   };
   const pageButtons = el('div', { class: 'result-page-buttons' });
   const button = (label, page, props = {}) => el('button', { type: 'button', class: 'ghost', text: label, ...props, onclick: () => go(page) });
@@ -808,12 +820,12 @@ function renderResultPagination() {
     resultPageSize = Number(size.value);
     resultPage = 1;
     renderResultTable();
-    nav.querySelector('select')?.focus({ preventScroll: true });
+    focusTable();
   });
   nav.append(range, pageButtons, size);
 }
 
-function openProductDrawer(snapshot) {
+function openProductDrawer(snapshot, opener) {
   const drawer = $('product-detail');
   $('product-detail-title').textContent = snapshot.title || '商品详情';
   const box = $('product-detail-body');
@@ -827,6 +839,11 @@ function openProductDrawer(snapshot) {
   if (snapshot.source_url) box.append(el('a', { class: 'host-launch', href: snapshot.source_url, target: '_blank',
     rel: 'noopener noreferrer', text: '打开商品原页' }));
   drawer.showModal();
+  $('product-detail-title').focus();
+  drawer.addEventListener('close', () => {
+    if (opener?.isConnected) opener.focus();
+    else $('result-table-title').focus();
+  }, { once: true });
 }
 
 function renderRunOutcome(run, sampleCount) {
@@ -1143,8 +1160,13 @@ function bind() {
     finally { submit.disabled = form.dataset.platform !== 'tiktok_shop'; }
   });
 
-  $('tab-config').addEventListener('click', () => switchTab('config'));
-  $('tab-workbench').addEventListener('click', () => switchTab('workbench'));
+  for (const view of ['config', 'workbench']) {
+    $(`tab-${view}`).addEventListener('click', (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      switchTab(view);
+    });
+  }
   $('scope-latest').addEventListener('click', () => setScope('latest'));
   $('scope-all').addEventListener('click', () => setScope('all'));
   $('scope-select').addEventListener('change', (e) => { if (e.target.value) setScope(e.target.value); });
@@ -1231,27 +1253,57 @@ function bind() {
     await loadSites(); await loadResults();
   });
 
-  $('btn-clear').addEventListener('click', () => $('clear-confirm').classList.remove('hidden'));
-  $('btn-clear-no').addEventListener('click', () => $('clear-confirm').classList.add('hidden'));
+  const clearDialog = $('clear-confirm');
+  const cancelClear = $('btn-clear-no');
+  const confirmClear = $('btn-clear-yes');
+  $('toast-close').addEventListener('click', () => $('toast').classList.remove('show'));
+  $('btn-clear').addEventListener('click', () => {
+    $('clear-error').textContent = '';
+    clearDialog.showModal();
+    cancelClear.focus();
+  });
+  cancelClear.addEventListener('click', () => clearDialog.close());
+  clearDialog.addEventListener('close', () => $('btn-clear').focus());
+  clearDialog.addEventListener('cancel', (event) => {
+    if (confirmClear.disabled) event.preventDefault();
+  });
   $('btn-clear-yes').addEventListener('click', async () => {
-    const r = await post('/api/clear', { confirmToken: 'clear-all-inline-confirm' });
-    $('clear-confirm').classList.add('hidden');
-    report(r, '已清空；可恢复区保留，点「恢复」或按 Ctrl/⌘+Z 可救回');
-    await Promise.all([loadResults(), loadRuns()]);
+    confirmClear.disabled = cancelClear.disabled = true;
+    try {
+      const r = await post('/api/clear', { confirmToken: 'clear-all-inline-confirm' });
+      if (!r.ok) throw new Error([r.message, r.hint].filter(Boolean).join('。'));
+      clearDialog.close();
+      report(r, '已清空；可恢复区保留，点「恢复」或按 Ctrl/⌘+Z 可救回');
+      await Promise.all([loadResults(), loadRuns()]);
+    } catch (error) {
+      if (clearDialog.open) $('clear-error').textContent = error.message;
+      else toast('暂时无法刷新结果', { error: true });
+    } finally {
+      confirmClear.disabled = cancelClear.disabled = false;
+      if (clearDialog.open) cancelClear.focus();
+    }
   });
 
   document.addEventListener('keydown', async (e) => {
-    const typing = e.target instanceof HTMLElement && /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName);
-    if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      if (e.key === '1' || e.key === 'ArrowLeft') switchTab('config');
-      if (e.key === '2' || e.key === 'ArrowRight') switchTab('workbench');
+    if (e.defaultPrevented || e.isComposing || document.querySelector('dialog[open]')) return;
+    const target = e.target;
+    const editing = target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(target.tagName));
+    if (editing) return;
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+      const arrowAllowed = target === document.body || target === $('tab-workbench') || target === $('tab-config');
+      const view = e.key === '1' || (arrowAllowed && e.key === 'ArrowLeft') ? 'workbench'
+        : e.key === '2' || (arrowAllowed && e.key === 'ArrowRight') ? 'config' : null;
+      if (view) {
+        e.preventDefault();
+        switchTab(view);
+        $(`tab-${view}`).focus();
+      }
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       report(await post('/api/restore', {}), '已恢复');
       await loadSites(); await loadResults();
     }
-    if (e.key === 'Escape') $('clear-confirm').classList.add('hidden');
   });
 }
 
@@ -1281,6 +1333,7 @@ async function init() {
     }
   }
   setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
     loadResearchStatus().catch(() => {});
     loadEffectivePlan().catch(() => {});
     if (!pollTimer) {

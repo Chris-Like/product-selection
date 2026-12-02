@@ -50,13 +50,14 @@ async function loadAssistantHistory() {
   }
 }
 
-async function request(path, body) {
-  const token = body ? (await request('/api/bootstrap')).token : null;
+async function request(path, body, signal) {
+  const token = body ? (await request('/api/bootstrap', undefined, signal)).token : null;
   const response = await fetch(path, body ? {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-auto-pick-token': token },
     body: JSON.stringify(body),
-  } : {});
+    signal,
+  } : { signal });
   const result = await response.json().catch(() => null);
   if (response.status === 404 && path === '/api/assistant-guide' && body) {
     throw new Error('当前选品台服务没有加载新接口。请在最新项目目录重启 npm start，再回到本页重试。');
@@ -105,8 +106,10 @@ function watchCapture(onUpdate) {
   let timer;
   async function poll() {
     try {
-      const payload = await request(endpoint);
-      if (!stopped) onUpdate(payload);
+      if (document.visibilityState === 'visible') {
+        const payload = await request(endpoint);
+        if (!stopped) onUpdate(payload);
+      }
     } catch {
       // 保留最近一次状态，等待本机服务恢复连接。
     }
@@ -463,6 +466,21 @@ function renderIntake(target, initialRequirements) {
     el('option', { value: '', text: '自动识别' }), el('option', { value: 'buy', text: '购买自用' }),
     el('option', { value: 'sell', text: '找销售机会' }), el('option', { value: 'source', text: '找货源' }),
   ]);
+  let generation;
+  const cancel = action('取消生成', async () => {
+    if (!generation || !stored?.id) return;
+    const jobId = stored.id;
+    const result = await request('/api/assistant-guide', { action: 'cancel', jobId }, AbortSignal.timeout(5000));
+    if (result.state !== 'cancelled') {
+      status.textContent = '建议已进入保存阶段，请等候结果。';
+      return;
+    }
+    generation.abort();
+    save({ requirements: goal.value });
+    status.textContent = '已取消。需求已保留，可修改后重试。';
+  }, status);
+  cancel.classList.add('ghost');
+  cancel.hidden = true;
   const next = action('下一步：生成选品建议', async () => {
     const requirements = goal.value.trim();
     if (!requirements) {
@@ -475,25 +493,39 @@ function renderIntake(target, initialRequirements) {
     }
     status.textContent = '正在等待 Codex 生成建议。若未及时返回，将先展示可编辑的本机草案。';
     goal.readOnly = true;
+    generation = new AbortController();
+    const signal = AbortSignal.any([generation.signal, AbortSignal.timeout(35_000)]);
     try {
       if (!stored?.id) save({ id: crypto.randomUUID(), requirements });
       let job = stored.started ? null : await request('/api/assistant-guide', {
         jobId: stored.id, requirements, purpose: purpose.value, selectionOverrides: await readSelectionOverrides(),
-      });
+      }, signal);
       if (job && !job.id) throw new Error('请重启选品台服务，加载最新的任务恢复接口。');
       if (job) {
         goal.value = job.requirements;
         save({ id: job.id, requirements: job.requirements, started: true });
       }
       const progressUrl = `/api/assistant-guide?job=${encodeURIComponent(stored.id)}`;
+      cancel.hidden = false;
+      let polls = 0;
       while (!job || job.state === 'running') {
-        if (job) await new Promise((resolve) => setTimeout(resolve, 1500));
-        job = await request(progressUrl);
+        if (job || document.visibilityState !== 'visible') await new Promise((resolve) => setTimeout(resolve, 1500));
+        signal.throwIfAborted();
+        if (document.visibilityState !== 'visible') continue;
+        job = await request(progressUrl, undefined, signal);
+        polls += 1;
+        if (job?.state === 'running' && polls === 5) status.textContent = '仍在生成建议，正在检查是否需要使用本机草案。';
         if (!job) {
           const message = '本机服务已重启或任务已过期。需求已保留，可以重新生成。';
           save({ requirements: goal.value, message });
           throw new Error(message);
         }
+      }
+      if (job.state === 'cancelled') {
+        save({ requirements: goal.value });
+        status.textContent = '已取消。需求已保留，可修改后重试。';
+        if (target === panel) showStage(1, '说一句你想找什么');
+        return;
       }
       if (job.state === 'failed') {
         save({ requirements: goal.value, message: job.message });
@@ -535,12 +567,21 @@ function renderIntake(target, initialRequirements) {
       step.focus();
     } catch (error) {
       if (target === panel) showStage(1, '说一句你想找什么');
+      if (generation.signal.aborted) return;
+      if (signal.aborted) {
+        const jobId = stored.id;
+        if (jobId) void request('/api/assistant-guide', { action: 'cancel', jobId }, AbortSignal.timeout(3000)).catch(() => undefined);
+        save({ requirements: goal.value });
+        throw new Error('等待生成超时，需求已保留。请重试。');
+      }
       throw error;
     } finally {
+      cancel.hidden = true;
+      generation = null;
       goal.readOnly = false;
     }
   }, status);
-  const controls = el('div', { class: 'inline-actions' }, [next, el('a', { href: configUrl(), target: '_blank', rel: 'noopener', text: 'AI 配置' })]);
+  const controls = el('div', { class: 'inline-actions' }, [next, cancel, el('a', { href: configUrl(), target: '_blank', rel: 'noopener', text: 'AI 配置' })]);
   if (stored?.resultSession) {
     controls.append(el('a', { href: `/assistant.html?session=${encodeURIComponent(stored.resultSession)}`, text: '查看上次生成的建议' }));
   }

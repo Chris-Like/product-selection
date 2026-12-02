@@ -6,6 +6,7 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { ok, err } from '../core/shared/result.js';
 import { failure } from '../core/shared/errors.js';
 
@@ -47,20 +48,36 @@ export function loginRedirected(currentUrl, entryUrl, rule = {}) {
   }
 }
 
-export function createAuthManager({ repos, sessions = new Map(), snapshotIntervalMs = 1500 } = {}) {
+export async function cleanAbandonedAuthSnapshots(dir, now = Date.now()) {
+  let entries;
+  try { entries = await fs.readdir(dir, { withFileTypes: true }); }
+  catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  for (const entry of entries) {
+    if (!entry.isFile() || !/\.json(?:\.[a-f0-9-]{36})?\.pending$/i.test(entry.name)) continue;
+    const file = path.join(dir, entry.name);
+    const meta = await fs.stat(file).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+    if (meta && now - meta.mtimeMs >= 10 * 60_000) await fs.rm(file, { force: true });
+  }
+}
+
+export function createAuthManager({ repos, sessions = new Map(), snapshotIntervalMs = 1500, loginTimeoutMs = 10 * 60_000 } = {}) {
   async function status(siteId) {
     const meta = (await repos.AuthStateRepository.meta(siteId)).data || {};
     const exists = await repos.AuthStateRepository.exists(siteId);
     const target = repos.AuthStateRepository.pathFor(siteId);
     const state = exists ? await readStorageState(target) : null;
+    const loggingIn = sessions.has(siteId);
+    const storedStatus = meta.status === 'logging_in' && !loggingIn
+      ? state ? (storageStateExpired(state) ? 'expired' : 'valid') : 'unknown'
+      : meta.status;
     return {
       site_id: siteId,
-      status: meta.status || 'unknown',
+      status: storedStatus || 'unknown',
       exists,
       path: target,
       updated_at: meta.updated_at || null,
       cookie_count: Array.isArray(state?.cookies) ? state.cookies.length : 0,
-      logging_in: sessions.has(siteId),
+      logging_in: loggingIn,
     };
   }
 
@@ -91,25 +108,31 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
     s.finalized = true;
     s.closed = true;
     if (s.timer) clearInterval(s.timer);
+    clearTimeout(s.expiry);
     try {
       const st = await s.context.storageState();
-      s.latest = Array.isArray(st.cookies) ? st.cookies.length : s.latest;
-      await fs.writeFile(s.pending, JSON.stringify(st), 'utf8');
+      if (Array.isArray(st.cookies)) s.snapshot = st;
     } catch { /* 窗口已关闭，用最后一次定时快照 */ }
 
-    if (s.latest > s.baseline) {
+    if ((s.snapshot?.cookies.length || 0) > s.baseline) {
+      const pending = `${s.target}.${randomUUID()}.pending`;
       try {
-        await fs.copyFile(s.pending, s.target);
-        await fs.rm(s.pending, { force: true });
+        await fs.writeFile(pending, JSON.stringify(s.snapshot), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        await fs.rename(pending, s.target);
         await mark(siteId, 'valid');
         s.result = 'saved';
       } catch {
         s.result = 'failed';
+      } finally {
+        await fs.rm(pending, { force: true }).catch(() => undefined);
       }
     } else {
-      await fs.rm(s.pending, { force: true }).catch(() => undefined);
-      await mark(siteId, s.prevStatus === 'valid' ? 'valid' : 'unknown');
-      s.result = 'no_cookies';
+      try {
+        await mark(siteId, s.prevStatus === 'valid' ? 'valid' : 'unknown');
+        s.result = 'no_cookies';
+      } catch {
+        s.result = 'failed';
+      }
     }
     sessions.delete(siteId);
     return s.result;
@@ -119,7 +142,8 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
   async function beginLogin(siteId, { playwright, url, intervalMs } = {}) {
     if (!playwright) return failure('PLAYWRIGHT_MISSING', { site: siteId });
     if (!url) return failure('RULE_MISSING', { site: siteId, field: '登录入口' });
-    await cancelLogin(siteId, { silent: true });
+    const cancelled = await cancelLogin(siteId, { silent: true });
+    if (!cancelled.ok) return cancelled;
     const prev = await status(siteId);
 
     let browser;
@@ -132,8 +156,8 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
       const target = repos.AuthStateRepository.pathFor(siteId);
       await fs.mkdir(path.dirname(target), { recursive: true });
       const session = {
-        browser, context, page, target, pending: `${target}.pending`,
-        baseline: 0, latest: 0, timer: null, finalized: false, closed: false,
+        browser, context, page, target, snapshot: null,
+        baseline: 0, timer: null, finalized: false, closed: false,
         prevStatus: prev.status, result: 'none',
       };
       try {
@@ -145,8 +169,7 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
         if (session.closed) return;
         try {
           const st = await context.storageState();
-          session.latest = Array.isArray(st.cookies) ? st.cookies.length : session.latest;
-          await fs.writeFile(session.pending, JSON.stringify(st), 'utf8');
+          if (!session.closed && Array.isArray(st.cookies)) session.snapshot = st;
         } catch { /* 窗口正在关闭，忽略单次快照 */ }
       };
       await tick();
@@ -154,7 +177,13 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
       session.timer = setInterval(() => { void tick(); }, ms);
       session.timer.unref?.();
       sessions.set(siteId, session);
-      browser.on('disconnected', () => { void finalize(siteId); });
+      session.expiry = setTimeout(() => {
+        if (sessions.get(siteId) === session) void cancelLogin(siteId).catch(() => undefined);
+      }, loginTimeoutMs);
+      session.expiry.unref?.();
+      browser.on('disconnected', () => {
+        if (sessions.get(siteId) === session) void finalize(siteId).catch(() => undefined);
+      });
       await mark(siteId, 'logging_in');
       return ok({
         site_id: siteId, url,
@@ -182,10 +211,11 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
   async function cancelLogin(siteId, { silent = false } = {}) {
     const s = sessions.get(siteId);
     if (!s) return ok();
+    if (s.finalized) return err('AUTH_REQUIRED', '登录态正在保存', '等待保存完成后查看登录状态');
     s.finalized = true;
     s.closed = true;
     if (s.timer) clearInterval(s.timer);
-    await fs.rm(s.pending, { force: true }).catch(() => undefined);
+    clearTimeout(s.expiry);
     sessions.delete(siteId);
     try { await s.browser.close(); } catch { /* 已关闭 */ }
     if (!silent) await mark(siteId, s.prevStatus || 'unknown');

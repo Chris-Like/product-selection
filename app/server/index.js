@@ -5,10 +5,12 @@ import { createRepositories } from '../store/index.js';
 import { PATHS, DEFAULT_PORT } from '../store/paths.js';
 import { createTaskRuntime } from './task.js';
 import { createRouter } from './router.js';
+import { cleanAbandonedAuthSnapshots } from '../collector/auth.js';
 
 /** 仅绑定 127.0.0.1；端口为示例值，待确认，可用 AUTO_PICK_PORT 覆盖。 */
 export async function startServer({ port = Number(process.env.AUTO_PICK_PORT || DEFAULT_PORT), paths = PATHS } = {}) {
   const repos = await createRepositories(paths);
+  await cleanAbandonedAuthSnapshots(paths.authDir);
   const runtime = await createTaskRuntime({ repos, paths });
   const agentToken = randomUUID();
   // 仅供同机 Skill 读取；令牌不经网页 API 返回，因此普通页面无法伪造模型回写。
