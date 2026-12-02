@@ -6,6 +6,7 @@ import { el, renderCell, clearNode } from './lib/render.js';
 import { createResultChart } from './lib/result-chart.js';
 import { renderSelectionProfile } from './lib/selection-profile.js';
 import { renderChecklists, counterexampleEditor } from './lib/checklists.js';
+import { confirmRemoval } from './lib/confirm-removal.js';
 
 const $ = (id) => document.getElementById(id);
 /** 从 :root 读取设计 token，供 ECharts 图色使用（fallback 为规范色值）。 */
@@ -75,14 +76,62 @@ async function projectData(path, body) {
 }
 
 let toastTimer;
-function toast(text, { error = false } = {}) {
+function purgeCollection(opener, { opId, description }, complete) {
+  confirmRemoval('确认永久删除？', description, opener, async () => {
+    await projectData('/api/collection/purge', { opId, confirm: true });
+    return complete();
+  });
+}
+
+async function loadDeletedCollections() {
+  const list = $('deleted-collection-list');
+  try {
+    const entries = await projectData('/api/collection/deleted');
+    list.replaceChildren(...entries.map(({ opId, kind, title, deletedAt }) => {
+      const label = kind === 'run' ? '采集轮次' : '商品明细';
+      const name = title || label;
+      return el('div', { class: 'row' }, [
+        el('span', { class: 'grow', text: `${label} · ${name} · ${new Date(deletedAt).toLocaleString('zh-CN')}` }),
+        el('button', { type: 'button', class: 'ghost danger', text: '永久删除', 'aria-label': `永久删除：${name}`,
+          onclick: (event) => purgeCollection(event.currentTarget, {
+            opId, description: kind === 'run' ? '这轮采集及其商品明细将永久删除，无法恢复。' : '这条商品明细将永久删除，无法恢复。',
+          }, async () => {
+            await loadDeletedCollections();
+            toast('已永久删除。');
+            return $('deleted-collections').querySelector('summary');
+          }),
+        }),
+      ]);
+    }));
+    if (!entries.length) list.textContent = '没有已删除的采集记录。';
+  } catch (error) {
+    list.textContent = error.message;
+  }
+}
+
+function toast(text, { error = false, restore, purge } = {}) {
   const n = $('toast');
   $('toast-status').textContent = '';
   $('toast-error').textContent = '';
   n.classList.add('show');
   $(error ? 'toast-error' : 'toast-status').textContent = String(text || '');
   clearTimeout(toastTimer);
-  if (!error && String(text || '').length < 80) toastTimer = setTimeout(() => {
+  const undo = $('toast-restore');
+  undo.hidden = !restore;
+  undo.onclick = restore ? async () => {
+    undo.disabled = true;
+    try { await restore(); toast('已恢复。'); }
+    catch (cause) { toast(cause.message, { error: true, restore, purge }); }
+    finally { undo.disabled = false; }
+  } : null;
+  const permanent = $('toast-purge');
+  permanent.hidden = !purge;
+  permanent.onclick = purge ? () => purgeCollection(permanent, purge, () => {
+    if ($('deleted-collections').open) void loadDeletedCollections();
+    toast('已永久删除。');
+    return n.querySelector('button:not([hidden])');
+  }) : null;
+  if (!error && !restore && String(text || '').length < 80) toastTimer = setTimeout(() => {
     if (!n.contains(document.activeElement)) n.classList.remove('show');
   }, 5000);
 }
@@ -696,7 +745,20 @@ async function loadRuns() {
     };
     row.addEventListener('click', pick);
     row.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
-    box.appendChild(row);
+    const remove = run.ended_at && el('button', { type: 'button', class: 'ghost danger',
+      text: '删除轮次', 'aria-label': `删除第 ${n} 轮采集`, onclick: (event) => {
+        confirmRemoval('删除这轮采集？', '这轮会从历史和商品明细中隐藏，可以恢复。', event.currentTarget, async () => {
+          const { opId } = await projectData('/api/run/delete', { batchId: run.batch_id });
+          if (currentScope === run.batch_id) await setScope('latest');
+          else await Promise.all([loadRuns(), loadResults()]);
+          toast('已删除采集轮次。', { restore: async () => {
+            await projectData('/api/restore', { opId });
+            await setScope(run.batch_id);
+          }, purge: { opId, description: '这轮采集及其商品明细将永久删除，无法恢复。' } });
+          return $('toast-restore');
+        });
+      } });
+    box.appendChild(el('div', { class: 'run-list-entry' }, [row, remove]));
   }
 }
 
@@ -776,7 +838,7 @@ function renderResultTable() {
       el('td', {}, [el('button', { class: 'product-link', text: s.title || '未取得商品标题', onclick: (event) => openProductDrawer(s, event.currentTarget) }),
         isLead ? tag('领先标的', 'ok') : null]),
       renderCell('td', s.price ?? '未获取', { class: `price-column ${s.field_status?.price === '值异常' ? 'abnormal' : ''}` }),
-      renderCell('td', s.shop_name || s.site_id || '未获取'),
+      renderCell('td', [s.shop_name || s.shop, snapshotSite(s)].filter(Boolean).join(' / ') || '未获取'),
       renderCell('td', batchLabel(s.batch_id)),
       el('td', {}, [
         el('button', {
@@ -788,6 +850,17 @@ function renderResultTable() {
             report(out, isLead ? '已取消打标' : '已标为领先标的');
             await loadResults();
           },
+        }),
+        el('button', { type: 'button', class: 'ghost danger', text: '删除', 'aria-label': `删除商品明细：${s.title || '未取得商品标题'}`,
+          onclick: (event) => confirmRemoval('删除这条商品明细？', '只删除本条采集观察，可以恢复。', event.currentTarget, async () => {
+            const { opId } = await projectData('/api/snapshot/delete', { batchId: s.batch_id, snapshotId: s.snapshot_id });
+            await Promise.all([loadRuns(), loadResults()]);
+            toast('已删除一条商品明细。', { restore: async () => {
+              await projectData('/api/restore', { opId });
+              await Promise.all([loadRuns(), loadResults()]);
+            }, purge: { opId, description: '这条商品明细将永久删除，无法恢复。' } });
+            return $('toast-restore');
+          }),
         }),
       ]),
     ]);
@@ -844,14 +917,24 @@ function renderResultPagination() {
   nav.append(range, pageButtons, size);
 }
 
+function snapshotSite(snapshot) {
+  const site = snapshot.site_id || snapshot.channel || snapshot.platform;
+  return site === 'taobao' ? '淘宝' : site;
+}
+
 function openProductDrawer(snapshot, opener) {
   const drawer = $('product-detail');
   $('product-detail-title').textContent = snapshot.title || '商品详情';
   const box = $('product-detail-body');
   clearNode(box);
-  const fields = [['展示价', snapshot.price], ['价格类型', snapshot.price_type], ['规格', snapshot.spec],
-    ['站点', snapshot.site_id], ['店铺', snapshot.shop_name], ['展示销量', snapshot.sales_display_band],
-    ['评价数', snapshot.review_count], ['采集时间', snapshot.as_of ? fmtTime(snapshot.as_of) : null], ['采集轮次', batchLabel(snapshot.batch_id)]];
+  const taobaoSearch = snapshotSite(snapshot) === '淘宝' && snapshot.page_kind === 'PG-2';
+  const fields = [[taobaoSearch ? '搜索页展示价（整数部分）' : '展示价', snapshot.price],
+    ['价格类型', snapshot.price_type ?? (taobaoSearch ? '待核对实际规格价、起步价或活动价' : null)],
+    ['规格', snapshot.spec ?? (taobaoSearch ? '到商品原页核对所选规格' : null)],
+    ['站点', snapshotSite(snapshot)], ['店铺', snapshot.shop_name || snapshot.shop], ['展示销量', snapshot.sales_display_band],
+    ['评价数', snapshot.review_count ?? (taobaoSearch ? '搜索结果未取得，原页待核对' : null)],
+    ['采集时间', snapshot.as_of ? fmtTime(snapshot.as_of) : null], ['采集轮次', batchLabel(snapshot.batch_id)]];
+  if (taobaoSearch) box.append(el('p', { class: 'hint', text: '来源为淘宝搜索结果。展示付款人数用于初筛，实际销量、质量和退货情况仍需核对。' }));
   box.append(el('dl', { class: 'product-fields' }, fields.flatMap(([label, value]) => [
     el('dt', { text: label }), el('dd', { text: value ?? '未获取' }),
   ])));
@@ -1270,6 +1353,10 @@ function bind() {
   $('btn-restore').addEventListener('click', async () => {
     report(await post('/api/restore', {}), '已恢复');
     await loadSites(); await loadResults();
+    if ($('deleted-collections').open) await loadDeletedCollections();
+  });
+  $('deleted-collections').addEventListener('toggle', (event) => {
+    if (event.currentTarget.open) void loadDeletedCollections();
   });
 
   const clearDialog = $('clear-confirm');

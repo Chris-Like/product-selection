@@ -97,6 +97,10 @@
           <button id="btn-restore" class="ghost">恢复</button>
           <button id="btn-clear" class="ghost danger" type="button" aria-haspopup="dialog">清空</button>
         </div>
+        <details id="deleted-collections">
+          <summary>已删除记录</summary>
+          <div id="deleted-collection-list" class="list"></div>
+        </details>
       </section>
     </section>
 
@@ -270,6 +274,8 @@
     <div id="product-detail-body"></div>
   </dialog>
   <div id="toast" class="toast"><span id="toast-status" role="status"></span><span id="toast-error" role="alert"></span>
+    <button id="toast-restore" type="button" class="ghost" hidden>恢复</button>
+    <button id="toast-purge" type="button" class="ghost danger" hidden>永久删除</button>
     <button id="toast-close" type="button" class="ghost" aria-label="关闭提示">关闭</button>
   </div>
   <script type="module" src="/app.js"></script>

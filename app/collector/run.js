@@ -127,6 +127,7 @@ export function createCollector(ctx) {
           keywords: unit?.keyword ? [unit.keyword] : (command.keywords ?? null),
           pages: unit?.page ? 1 : (command.pages ?? null),
         };
+        if (stopRequested) return { ...base, status: 'disabled', reason: '本轮已停止' };
         const r = await services.capture.capture(cap, fieldResult);
         if (!r.ok) return { ...base, status: 'failed', reason: r.message };
         return { ...base, status: 'done', stored: r.data.stored.length, skipped: r.data.skipped.length };
@@ -260,7 +261,7 @@ export function createCollector(ctx) {
     const state = stopRequested ? 'stopped' : hasFailure ? 'partial' : 'done';
     const endedAt = new Date().toISOString();
     const needAuth = results.some((r) => r.status === 'auth_expired' || r.status === 'auth_required');
-    const message = needAuth
+    const message = stopRequested ? '已停止本轮采集，已保存的商品明细仍可查看。' : needAuth
       ? '有站点需要重新登录：到「配置」页点该站的「登录」，本人在打开的浏览器里登录一次'
       : hasFailure ? '部分站点未完成，原因见逐站状态；已采数据不受影响' : '本轮采集完成';
     const stored = results.reduce((n, r) => n + (Number(r.stored) || 0), 0);

@@ -122,8 +122,8 @@ export function counterexampleEditor(batchId, request, write) {
     const status = el('p', { role: 'status', text: '正在读取本轮证据…' });
     content.append(status);
     try {
-      const { falsifier, assessment, observations } = await request(`/api/counterexample?batchId=${encodeURIComponent(batchId)}`);
-      let version = assessment?.version || 0;
+      const { falsifier, assessment, observations, version: latestVersion } = await request(`/api/counterexample?batchId=${encodeURIComponent(batchId)}`);
+      let version = latestVersion;
       if (!falsifier) { status.textContent = '本轮未设定证伪条件。'; return; }
       const state = pick({ insufficient: '本轮无足够证据核对', supported: '有证据的反例' }, assessment?.status || 'insufficient');
       const explanation = field('反例说明', assessment?.explanation, true);

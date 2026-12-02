@@ -24,6 +24,27 @@ test('汽车用品的实用与低退货需求生成可核对方向，纠正预�
   assert.equal(needsLocalDraftRepair({ ...old, local_queries_edited: true }), false);
 });
 
+test('电脑增高支架的本机草案给出具体商品方向和核对项', async () => {
+  const requirements = '桌面办公用品 电脑增高支架 质量好 退货少';
+  const guidance = localAssistantGuidance(requirements);
+  assert.deepEqual(guidance.queries, ['固定式笔记本电脑增高支架', '折叠式笔记本电脑增高支架', '桌面显示器增高架']);
+  assert.deepEqual(guidance.recommendations.map(({ name }) => name), guidance.queries);
+  assert.match(guidance.recommendations[0].check, /承重/);
+  assert.match(guidance.signal_watch, /未获取实际退货率/);
+  assert.deepEqual(localAssistantGuidance('显示器增高架，质量好').queries, ['桌面显示器增高架']);
+
+  const service = make();
+  await service.setMode('agent_assisted');
+  const started = await service.startAgentResearch({ taskType: 'direction_validation' });
+  const sessionId = started.data.session.session_id;
+  const staged = await service.applyAgentGuidance({ sessionId, expectedVersion: 1, localFallback: true,
+    guidance: { type: 'guided_plan', requirements, queries: ['电脑增高支架'], recommendations: [] } });
+  assert.equal(needsLocalDraftRepair(staged.data.draft), true);
+  const preview = await service.updateGuidedPlan({ sessionId, expectedVersion: 2, action: 'preview' });
+  assert.deepEqual(preview.data.draft.recommendations, guidance.recommendations);
+  assert.deepEqual(preview.data.draft.queries, guidance.queries);
+});
+
 test('识别 30 快钱的原始输入，旧草案可自动识别并修复', () => {
   const requirements = '我选品30快钱以内的文具，要求质量好 学生比较实用且愿意买的 不得不买的文具';
   const guidance = localAssistantGuidance(requirements);

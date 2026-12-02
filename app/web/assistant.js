@@ -1,5 +1,6 @@
 import { el, clearNode } from './lib/render.js';
 import { selectionOverrides } from './lib/selection-profile.js';
+import { confirmRemoval } from './lib/confirm-removal.js';
 
 const step = document.querySelector('#guide-step');
 const stages = document.querySelector('#guide-stages');
@@ -43,6 +44,29 @@ async function loadAssistantHistory() {
           ...(entry.sessionId === sessionId && { 'aria-current': 'page' }) }),
         el('span', { class: 'footnote', text: `${Number.isNaN(when.getTime()) ? '' : when.toLocaleString('zh-CN') } · ${entry.count} 条观察` }),
         el('a', { href: `/?batch=${encodeURIComponent(entry.batchId)}&assistant=${encodeURIComponent(entry.sessionId)}#results`, text: '商品明细' }),
+        el('button', { type: 'button', class: 'ghost danger', text: '删除轮次', 'aria-label': `删除轮次：${entry.title}`,
+          onclick: (event) => confirmRemoval('删除这轮采集？', '轮次及其商品明细会从列表中隐藏，可以恢复。', event.currentTarget, async () => {
+            const { opId } = await request('/api/run/delete', { batchId: entry.batchId });
+            if (sessionId === entry.sessionId) render(await request(endpoint));
+            await loadAssistantHistory();
+            const feedback = el('span', { role: 'status' });
+            const restore = action('恢复这轮', async () => {
+              await request('/api/restore', { opId });
+              if (sessionId === entry.sessionId) render(await request(endpoint));
+              await loadAssistantHistory();
+              document.querySelector('#guide-history-title').focus();
+            }, feedback);
+            const permanent = el('button', { type: 'button', class: 'ghost danger', text: '永久删除',
+              onclick: (click) => confirmRemoval('永久删除这轮采集？', '这轮采集及其商品明细将永久删除，无法恢复。', click.currentTarget, async () => {
+                await request('/api/collection/purge', { opId, confirm: true });
+                status.textContent = '已永久删除采集轮次。';
+                return document.querySelector('#guide-history-title');
+              }),
+            });
+            status.replaceChildren('已删除采集轮次。 ', restore, permanent, feedback);
+            return restore;
+          }),
+        }),
       ]);
     }));
   } catch {
@@ -119,6 +143,23 @@ function watchCapture(onUpdate) {
   return () => { stopped = true; clearTimeout(timer); };
 }
 
+function captureStopControl(id) {
+  const feedback = el('span', { class: 'hint', role: 'status' });
+  const button = el('button', { type: 'button', class: 'ghost danger', text: '停止采集' });
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      const { stopped } = await request('/api/capture/stop', { sessionId: id });
+      feedback.textContent = stopped ? '正在停止，已保存的商品会保留。' : '当前没有可停止的采集，正在检查最新状态。';
+      button.disabled = stopped;
+    } catch (error) {
+      feedback.textContent = error.message;
+      button.disabled = false;
+    }
+  });
+  return el('div', { class: 'inline-actions' }, [button, feedback]);
+}
+
 nextToggle.addEventListener('click', () => {
   nextBody.hidden = !nextBody.hidden;
   nextToggle.setAttribute('aria-expanded', String(!nextBody.hidden));
@@ -128,10 +169,15 @@ nextToggle.addEventListener('click', () => {
 });
 
 function renderResult({ session, draft, run, facts, capture_error }) {
-  if (run?.ended_at) void loadAssistantHistory();
+  if (run?.ended_at && !run.deleted_at) void loadAssistantHistory();
   showStage(3, '采集结果');
   clearNode(panel);
   panel.append(el('p', { text: draft.requirements }));
+  if (run?.deleted_at) {
+    panel.append(el('p', { text: '这轮采集已删除，可在专业工作台的基础配置中恢复。' }));
+    nextCard.hidden = false;
+    return;
+  }
   if (!run) {
     const notice = el('div', { class: 'inline-actions' });
     panel.append(el('p', { text: capture_error?.message || '本轮还没有采集记录。' }),
@@ -147,7 +193,7 @@ function renderResult({ session, draft, run, facts, capture_error }) {
   }
   if (run.state === 'running' && !run.ended_at) {
     const progress = el('p', { class: 'guide-outcome', dataset: { state: 'running' }, role: 'status', text: captureProgress(run, draft.queries.length) });
-    panel.append(progress);
+    panel.append(progress, captureStopControl(session.session_id));
     const stop = watchCapture((payload) => {
       if (payload.run?.ended_at) {
         stop();
@@ -191,6 +237,8 @@ function renderResult({ session, draft, run, facts, capture_error }) {
 
 async function capture(version, queryCount, notice) {
   message.textContent = captureProgress(null);
+  const control = captureStopControl(sessionId);
+  notice.after(control);
   const stop = watchCapture(({ run }) => {
     const progress = run?.ended_at ? '正在汇总采集结果…' : captureProgress(run, queryCount);
     if (message.textContent !== progress) message.textContent = progress;
@@ -215,6 +263,7 @@ async function capture(version, queryCount, notice) {
     throw error;
   } finally {
     stop();
+    control.remove();
   }
 }
 
@@ -314,6 +363,8 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
   if (draft.local_fallback) {
     panel.append(el('p', { class: 'guide-outcome', dataset: { state: 'partial' },
       text: '以下是本机草案。自定义指令和语义偏好尚未由 AI 应用，请先核对并调整搜索词。' }));
+  } else if (draft.recommendations_local) {
+    panel.append(el('p', { class: 'hint', text: '下方商品方向由本机按需求整理，实际规格和退货情况待核对。' }));
   }
   panel.append(el('h3', { text: '推荐优先看的商品' }));
   const recommendations = draft.recommendations || [];

@@ -80,7 +80,13 @@ const automotiveDirections = [
   { name: '汽车后备箱防滑固定挡块', reason: '用于减少后备箱里的物品滑动，安装方式可以实测。', check: '核对挡块尺寸和垫面要求，重点看不粘、滑动和不适配的反馈。' },
 ];
 
-export function localAssistantGuidance(requirements) {
+const computerStandDirections = [
+  { name: '固定式笔记本电脑增高支架', reason: '适合长期放在办公桌上配合外接键盘，固定结构的活动部件少。', check: '核对适配尺寸、额定承重、底座防滑和左右晃动反馈。' },
+  { name: '折叠式笔记本电脑增高支架', reason: '适合需要收纳或在不同桌面使用的笔记本电脑。', check: '核对铰链松动、档位锁止、防滑垫和前挡是否硌手。' },
+  { name: '桌面显示器增高架', reason: '适合台式显示器，支撑面还能腾出下方桌面空间。', check: '量显示器底座宽深，核对架面承重、桌面占地和运输磕碰反馈。' },
+];
+
+export function localAssistantGuidance(requirements, context) {
   const text = normalizeSelectionText(requirements);
   const budget = /(?:预算\s*(?:上限\s*)?(?:为|是|:|控制在|不超过|不高于)?\s*(\d+(?:\.\d{1,2})?)\s*(?:人民币|元|块\s*钱?|圆)?(?:\s*(?:以内|以下|之内|内))?|(?:不超过|不高于|最多|至多)\s*(\d+(?:\.\d{1,2})?)\s*(?:元|块\s*钱?|圆)|(\d+(?:\.\d{1,2})?)\s*(?:元|块\s*钱?|圆)\s*(?:以内|以下|之内|内))/u;
   const match = text.match(budget);
@@ -88,33 +94,37 @@ export function localAssistantGuidance(requirements) {
     .replace(/^(?:(?:我\s*)?(?:想要?|准备|希望)?\s*(?:帮我\s*)?(?:做选品|选品|选购|购买|买|找)\s*)+/u, '')
     .replace(/^\s*的\s*/u, '')
     .split(/(?:要求|希望|优先考虑|优先找)/u)[0].trim();
-  const keyword = keywordFromMessage(subject);
+  const keyword = keywordFromMessage(subject).replace(/(?:\s+(?:质量好|退货少|做工好|实用))+$/u, '').trim();
   const preferences = text.match(/(?:优先考虑|优先找)\s*([^。！？；;]+)/u)?.[1];
   const preferred = preferences ? preferences.split(/[、，,]|和/u).map(keywordFromMessage).filter(Boolean) : [];
   const stationery = /^(?:学生(?:用|实用)?\s*)?文具(?:用品)?$/u.test(keyword);
   const studentStationery = stationery && /学生|上学|课堂/u.test(text);
   const automotive = /^(?:汽车|车载|车用)\s*用品$/u.test(keyword) && /退货少|实用/u.test(text);
-  const recommendations = stationery ? studentStationeryDirections : automotive ? automotiveDirections : [];
-  const seeds = recommendations.length && (studentStationery || !preferred.length) ? recommendations.map(({ name }) => name) : [keyword];
-  const queries = [...new Set([...preferred, ...seeds].filter(Boolean))].slice(0, seeds.length > 1 ? GUIDED_QUERY_LIMIT : 3);
+  const stand = /(?:电脑|笔记本|显示器)\s*(?:桌面)?\s*增高\s*(?:支架|架)/u.test(text);
+  const standDirections = /(?:笔记本|手提电脑)\s*(?:电脑)?\s*增高/u.test(text) ? computerStandDirections.slice(0, 2)
+    : /显示器\s*增高/u.test(text) ? computerStandDirections.slice(2) : computerStandDirections;
+  const namedItems = preferred.length ? preferred : /(?:支架|增高架|收纳盒|理线夹|键盘托|桌垫|笔记本|中性笔)$/u.test(keyword) ? [keyword] : [];
+  const directions = stand ? standDirections : stationery ? studentStationeryDirections : automotive ? automotiveDirections
+    : namedItems.map((name) => ({ name, reason: '按你指定的商品方向查找同类候选。', check: '核对实际规格、用料、差评和退换条件；实际退货率待验证。' }));
+  const recommendations = directions.filter(({ name }) => !conflictsWithSelection(name, context));
+  const seeds = directions.length && (stand || studentStationery || !preferred.length) ? recommendations.map(({ name }) => name) : [keyword];
+  const queries = [...new Set([...preferred, ...seeds].filter((query) => query && !conflictsWithSelection(query, context)))].slice(0, seeds.length > 1 ? GUIDED_QUERY_LIMIT : 3);
   const taskType = /选品|销售机会|好卖/u.test(text) ? 'opportunity_discovery' : 'direction_validation';
   const maxPrice = match ? budgetLimit(Number(match[1] || match[2] || match[3])) : null;
-  const summary = studentStationery ? '学生实用文具，优先核对做工、材质和日常使用需求。'
+  const summary = stand ? '围绕桌面电脑增高支架，优先核对设备适配、承重、稳定性和做工。' : studentStationery ? '学生实用文具，优先核对做工、材质和日常使用需求。'
     : automotive ? '先看用途明确、无需接电的汽车用品。低退货是待验证目标，优先核对适配、规格与包装。' : null;
   return { requirements, summary, recommendations, queries, taskType, max_price: maxPrice,
-    signal_watch: studentStationery ? '核对学生日常用途、套装数量与规格。质量可先查纸张厚度、笔芯规格或文件袋材质，再抽查评价或样品。'
+    signal_watch: stand ? '重点看尺寸不符、底座晃动和铰链松动等反馈。当前未获取实际退货率。' : studentStationery ? '核对学生日常用途、套装数量与规格。质量可先查纸张厚度、笔芯规格或文件袋材质，再抽查评价或样品。'
       : automotive ? '核对是否无需接电、是否需要按车型购买，以及完整商品的价格。当前未获取实际退货率。' : null,
     falsifier: studentStationery ? '排除低价配件、规格不明和大包装起批。是否愿意购买需再验证。'
       : automotive ? '若预算内价格只对应配件或小规格，或需要按车型适配、易掉落或损伤内饰，应暂缓该方向。' : null };
 }
 
-export function needsLocalDraftRepair(draft) {
+export function needsLocalDraftRepair(draft, context) {
   if (!draft?.local_fallback || draft.local_queries_edited) return false;
   const queries = draft.queries || [];
   if (queries.some((query) => /^(?:我(?:想|选品)|帮我)|^\s*\d+(?:\.\d+)?\s*(?:元|块\s*钱?|圆)\s*(?:以内|以下|之内|内)/u.test(normalizeSelectionText(query)))) return true;
-  const requirements = draft.requirements || '';
-  if (queries.length !== 1 || !/^(?:汽车|车载|车用)\s*用品$/u.test(queries[0]) || !/退货少|实用/u.test(requirements)) return false;
-  return !draft.recommendations?.length;
+  return !draft.recommendations?.length && localAssistantGuidance(draft.requirements || '', context).recommendations.length > 0;
 }
 
 function entryForKeyword(entry, keyword) {
@@ -485,15 +495,23 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
       await analysis.set(`plan-draft:${session.session_id}`, { ...draft, queries, keyword: queries[0],
         ...(draft.local_fallback ? { local_queries_edited: true } : {}) });
     }
-    if (c.action === 'refresh_local') {
+    const repair = c.action === 'preview' && needsLocalDraftRepair(draft, session.selection_context);
+    if (c.action === 'refresh_local' || repair) {
       if (!draft.local_fallback) return err('PERMISSION_DENIED', '仅本机草案支持重新整理', '可直接编辑搜索词');
-      const guidance = localAssistantGuidance(draft.requirements);
+      const guidance = localAssistantGuidance(draft.requirements, session.selection_context);
       if (!guidance.queries.length) return err('STORAGE_FAILED', '请补充具体商品名', '修改需求后再试');
       await analysis.set(`plan-draft:${session.session_id}`, {
         ...draft, queries: guidance.queries, keyword: guidance.queries[0], max_price: draft.max_price ?? guidance.max_price,
         requirements_summary: guidance.summary, recommendations: guidance.recommendations,
         signal_watch: guidance.signal_watch, falsifier: guidance.falsifier,
         requirements_changed: false, local_queries_edited: false,
+      });
+    }
+    if (c.action === 'preview' && !draft.local_fallback && !draft.recommendations?.length) {
+      const local = localAssistantGuidance(draft.requirements, session.selection_context);
+      if (local.recommendations.length) await analysis.set(`plan-draft:${session.session_id}`, {
+        ...draft, recommendations: local.recommendations, recommendations_local: true,
+        signal_watch: draft.signal_watch || local.signal_watch,
       });
     }
     if (c.action === 'requirements') {
@@ -503,11 +521,12 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
         return err('STORAGE_FAILED', '请填写需求，预算需为正数或留空', '修改后再检查搜索词');
       }
       const changed = requirements !== draft.requirements;
-      const localGuidance = changed && draft.local_fallback ? localAssistantGuidance(requirements) : null;
+      const localGuidance = changed ? localAssistantGuidance(requirements, session.selection_context) : null;
       await analysis.set(`plan-draft:${session.session_id}`, {
         ...draft, requirements, max_price: maxPrice,
         requirements_summary: changed ? localGuidance?.summary ?? null : draft.requirements_summary,
         recommendations: changed ? localGuidance?.recommendations ?? [] : draft.recommendations,
+        recommendations_local: changed ? Boolean(localGuidance?.recommendations.length) : draft.recommendations_local,
         requirements_changed: changed || draft.requirements_changed || false,
         signal_watch: changed ? localGuidance?.signal_watch ?? null : draft.signal_watch,
         falsifier: changed ? localGuidance?.falsifier ?? null : draft.falsifier,
@@ -569,15 +588,16 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     const falsifier = plan.falsifier || (legacy ? { id: hash([plan.plan_id, legacy]), text: legacy } : null);
     const saved = (await analysis.get(`counterexample:${batchId}`)).data;
     const rows = ((await snapshots.findByBatch(batchId)).data || []).filter((row) => row.record_status === 'stored');
-    return ok({ batchId, falsifier, assessment: saved?.falsifier_id === (falsifier?.id ?? null) ? saved : null,
+    const visible = new Set(rows.map((row) => row.snapshot_id));
+    return ok({ batchId, falsifier, version: saved?.version || 0, assessment: saved?.falsifier_id === (falsifier?.id ?? null) &&
+      saved.observation_ids.every((id) => visible.has(id)) ? saved : null,
       observations: rows.map(({ snapshot_id, title, source_url }) => ({ id: snapshot_id, title, url: source_url })) });
   }
 
   async function saveCounterexample(c) {
     const result = await counterexample(c.batchId);
     if (!result.ok) return result;
-    const { falsifier, observations, assessment } = result.data;
-    const version = assessment?.version || 0;
+    const { falsifier, observations, version } = result.data;
     if (c.expectedVersion !== version) {
       return err('STALE_WRITE', '本轮反例记录已更新', '刷新结果后重新核对');
     }

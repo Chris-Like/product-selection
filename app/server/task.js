@@ -65,6 +65,32 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   const captureCommands = new Set(['CAPTURE_RUN', 'ASSISTANT_CAPTURE', 'WORKBENCH_CAPTURE']);
   let activeCapture;
 
+  async function refreshBatchFacts(batchId) {
+    const run = (await repos.RunRepository.find(batchId)).data;
+    if (!run?.ended_at || run.deleted_at) return;
+    const plan = (await repos.AnalysisRepository.get(`plan:${batchId}`)).data;
+    await services.analysis.facts(batchId, { plan, queryResults: run.sites || [] });
+  }
+
+  async function closeInterruptedCapture(run) {
+    const batchId = run.batch_id;
+    const stored = (await repos.SnapshotRepository.findByBatch(batchId)).data
+      .filter((row) => row.record_status === 'stored').length;
+    const message = '本轮采集中断。已保存的商品明细仍可查看，未完成的搜索词可另开一轮采集。';
+    const sites = (run.sites || []).map((site) => ['pending', 'running'].includes(site.status)
+      ? { ...site, status: 'failed', reason: '本轮采集中断' } : site);
+    for (const unit of run.plan_units || []) {
+      if (!sites.some((site) => site.query_id === unit.query_id)) {
+        sites.push({ ...unit, status: 'failed', reason: '采集中断前未执行此搜索词' });
+      }
+    }
+    const status = { state: stored ? 'partial' : 'failed', ended_at: new Date().toISOString(), sites, message };
+    await repos.RunRepository.upsert({ batch_id: batchId, ...status, stored });
+    const task = (await repos.TaskRepository.get()).data;
+    if (task.batch_id === batchId && task.state === 'running') await repos.TaskRepository.patch(status);
+    return { ...status, batchId, results: sites, stored };
+  }
+
   async function generateAssistantPlan(text, overrides, purpose, signal, markSaving) {
     if (await services.analysis.getMode() !== 'agent_assisted') {
       return err('PERMISSION_DENIED', '请在基础配置中开启 Agent 协作。', '开启后回到助手点击下一步');
@@ -96,7 +122,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     } catch {
       if (signal.aborted) return err('STALE_WRITE', '已取消生成', '可以修改需求后重试');
       controller.abort();
-      guidance = localAssistantGuidance(text);
+      guidance = localAssistantGuidance(text, context);
       localFallback = true;
       if (!guidance.queries.length && purpose === 'buy') return err('STORAGE_FAILED', '暂未识别到商品名，请补充具体商品后重试。', '例如：20 元以内的 A5 笔记本');
     } finally {
@@ -113,8 +139,17 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     }
     guidance = { ...guidance,
       queries: guidance.queries.filter((query) => !conflictsWithSelection(query, context)),
-      recommendations: guidance.recommendations?.filter((row) => !conflictsWithSelection(row.name, context)),
+      recommendations: guidance.recommendations?.filter((row) =>
+        [row?.name, row?.reason, row?.check].every((value) => typeof value === 'string' && value.trim()) &&
+        !conflictsWithSelection(row.name, context)),
     };
+    if (!localFallback && purpose === 'buy' && !guidance.recommendations?.length) {
+      const local = localAssistantGuidance(text, context);
+      if (local.recommendations.length) {
+        guidance = local;
+        localFallback = true;
+      }
+    }
     if (purpose === 'sell' || purpose === 'source') {
       const options = (guidance.recommendations || []).slice(0, 3).map(({ name, reason, check }) =>
         ({ name, reason, check }));
@@ -187,7 +222,12 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   const handlers = {
     SELECTION_PROFILE_UPDATE: (command) => profiles.update(command),
     DECISION_CHECKLIST_SAVE: (command) => checklists.save(command),
-    COUNTEREXAMPLE_SAVE: (command) => services.analysis.saveCounterexample(command),
+    COUNTEREXAMPLE_SAVE: async (command) => {
+      if ((await repos.RunRepository.find(command.batchId)).data?.deleted_at) {
+        return err('STALE_WRITE', '采集轮次已删除', '恢复轮次后再核对');
+      }
+      return services.analysis.saveCounterexample(command);
+    },
     INTERVIEW_SCOPE_UPDATE: (command) => services.analysis.updateInterviewScope(command),
     AGENT_RESEARCH_START: (command) => services.analysis.startAgentResearch(command),
     AGENT_RESEARCH_GUIDANCE: (command) => services.analysis.applyAgentGuidance(command),
@@ -268,6 +308,11 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     AUTH_CANCEL: (c) => collector.auth.cancelLogin(c.siteId),
     AUTH_MARK: (c) => collector.auth.mark(c.siteId, c.status),
     CAPTURE_RUN: async (c) => {
+      const batchId = c.batchId || `batch:${c.commandId}`;
+      const existing = (await repos.RunRepository.find(batchId)).data;
+      if (existing?.ended_at) return ok({
+        state: existing.state, batchId, results: existing.sites || [], stored: existing.stored || 0,
+      });
       // 页面先保存 intent/plan，再把同一批次交给采集器，避免“只改显示、不改实际 URL”。
       const savedPlan = c.batchId ? (await repos.AnalysisRepository.get(`plan:${c.batchId}`)).data : null;
       const plan = c.plan || savedPlan || null;
@@ -275,11 +320,16 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       if (activeCapture?.stopRequested) return err('CAPTURE_RUNNING', '已取消等待中的采集', '需要采集时重新提交');
       const result = await collector.run({
         ...c,
+        batchId,
         plan,
         keywords: units.map((u) => u.keyword).filter(Boolean),
         pages: units.length ? 1 : c.pages,
         intent_version: plan?.intent_version || null,
         plan_version: plan?.plan_version || null,
+      }).catch(async (error) => {
+        const run = (await repos.RunRepository.find(batchId)).data;
+        if (!run || run.ended_at) throw error;
+        return ok(await closeInterruptedCapture(run));
       });
       if (result.ok) await services.analysis.facts(result.data.batchId, { plan, queryResults: result.data.results });
       return result;
@@ -322,7 +372,8 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       }
       return handlers.CAPTURE_RUN({ batchId: `batch:${c.commandId}`, plan: current?.plan });
     },
-    CAPTURE_STOP: () => {
+    CAPTURE_STOP: ({ sessionId } = {}) => {
+      if (sessionId && activeCapture?.sessionId !== sessionId) return ok({ stopped: false });
       const stopped = collector.stop();
       if (activeCapture) activeCapture.stopRequested = true;
       return ok({ stopped: stopped || Boolean(activeCapture) });
@@ -334,17 +385,57 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     DECISION_MANUAL: (c) => services.decision.manualFieldValue(c),
     DECISION_IGNORE: (c) => services.decision.ignoreAnomaly(c),
     UNDO: (c) => services.recovery.undo(c),
+    SNAPSHOT_DELETE: async (c) => {
+      const run = (await repos.RunRepository.find(c.batchId)).data;
+      const records = (await repos.SnapshotRepository.findByBatch(c.batchId)).data || [];
+      if (typeof c.batchId !== 'string' || !c.batchId || typeof c.snapshotId !== 'string' ||
+        run?.deleted_at || (run && !run.ended_at) ||
+        !records.some((row) => row.snapshot_id === c.snapshotId && row.record_status === 'stored')) {
+        return err('STALE_WRITE', '这条商品明细不可删除', '刷新结果后重新选择');
+      }
+      const result = await services.recovery.undo({ ...c, targetId: c.snapshotId });
+      if (result.ok) await refreshBatchFacts(c.batchId);
+      return result;
+    },
+    RUN_DELETE: async (c) => {
+      if (typeof c.batchId !== 'string' || !c.batchId) return err('STORAGE_FAILED', '缺少采集轮次', '选择历史采集后重试');
+      const run = (await repos.RunRepository.find(c.batchId)).data;
+      if (!run?.ended_at || run.deleted_at) return err('STALE_WRITE', '这轮采集不可删除', '只可删除仍可见的已结束轮次');
+      const opId = `run-delete:${c.commandId}`;
+      const createdAt = new Date().toISOString();
+      await repos.RecoverableRepository.put({ op_id: opId, kind: 'run', batch_id: c.batchId, target_refs: [], created_at: createdAt });
+      const result = await repos.RunRepository.upsert({ batch_id: c.batchId, deleted_at: createdAt, delete_op_id: opId });
+      return result.ok ? ok({ opId, batchId: c.batchId }) : result;
+    },
+    COLLECTION_PURGE: async (c) => {
+      if (typeof c.opId !== 'string' || c.confirm !== true) return err('STALE_WRITE', '请确认永久删除', '重新打开删除确认');
+      const result = await repos.AdminRepository.purgeDeletedCollection(c.opId);
+      if (result.ok && result.data.kind === 'undo') await refreshBatchFacts(result.data.batchId);
+      return result;
+    },
     CLEAR_ALL: (c) => services.recovery.clearAll(c),
     TEMP_SORT_OFF: (c) => services.recovery.setTempSortOff(c),
     RESTORE: async (c) => {
       const list = (await repos.RecoverableRepository.list()).data || [];
-      const op = list.find((o) => o.op_id === c.opId) || list[list.length - 1];
+      const op = c.opId ? list.find((o) => o.op_id === c.opId) : list.findLast((o) => !o.restored_at);
+      if (op?.kind === 'run') {
+        if (!op.restored_at) {
+          const run = (await repos.RunRepository.find(op.batch_id)).data;
+          if (!run || run.delete_op_id !== op.op_id) return err('STALE_WRITE', '这条轮次恢复记录已失效', '刷新历史后重试');
+          const result = await repos.RunRepository.upsert({ batch_id: op.batch_id, deleted_at: null, delete_op_id: null });
+          if (!result.ok) return result;
+          await repos.RecoverableRepository.markRestored(op.op_id);
+        }
+        return ok({ opId: op.op_id, restored: true, kind: 'run' });
+      }
       if (op && op.kind === 'site') {
         await repos.SiteRepository.restore(op.site_id);
         await repos.RecoverableRepository.markRestored(op.op_id);
         return ok({ opId: op.op_id, restored: true, kind: 'site' });
       }
-      return services.recovery.restore(c);
+      const result = await services.recovery.restore(c);
+      if (result.ok && op?.batch_id) await refreshBatchFacts(op.batch_id);
+      return result;
     },
   };
 
@@ -353,6 +444,12 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     handlers,
     onChanged: () => undefined,
   });
+  for (const run of (await repos.RunRepository.list()).data) {
+    if (run.state === 'running' && !run.ended_at) {
+      await closeInterruptedCapture(run);
+      await refreshBatchFacts(run.batch_id);
+    }
+  }
   await bus.replay();
 
   function submit(input) {
@@ -369,7 +466,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       if (activeCapture.commandId === command.commandId && activeCapture.type === command.type) return activeCapture.result;
       return Promise.resolve(err('CAPTURE_RUNNING', '已有采集请求正在准备或执行', '到采集进度查看当前轮；结束后可重新提交'));
     }
-    const reservation = { commandId: command.commandId, type: command.type, stopRequested: false };
+    const reservation = { commandId: command.commandId, type: command.type, sessionId: command.sessionId, stopRequested: false };
     activeCapture = reservation;
     reservation.result = bus.execute(command).finally(() => {
       if (activeCapture === reservation) activeCapture = undefined;
@@ -408,7 +505,8 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       return ok(job);
     },
     decisionChecklists: checklists.list,
-    counterexample: services.analysis.counterexample,
+    counterexample: async (batchId) => (await repos.RunRepository.find(batchId)).data?.deleted_at
+      ? err('STALE_WRITE', '采集轮次已删除', '恢复轮次后再核对') : services.analysis.counterexample(batchId),
     selectionProfile: profiles.read,
     directResearchStatus: direct.status,
     configureDirectResearch: direct.configure,
@@ -520,11 +618,15 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       }
       const { session, draft } = research.data;
       const run = session.batch_id ? (await repos.RunRepository.find(session.batch_id)).data : null;
-      const facts = run?.ended_at ? (await repos.AnalysisRepository.get(`facts:${run.batch_id}`)).data : null;
-      const localRecommendations = draft.local_fallback && draft.requirements ? localAssistantGuidance(draft.requirements).recommendations : [];
-      const displayDraft = localRecommendations.length > (draft.recommendations?.length || 0)
-        ? { ...draft, recommendations: localRecommendations } : draft;
-      return ok({ session, draft: displayDraft, run, facts, needs_local_repair: session.state === 'plan_draft' && needsLocalDraftRepair(draft) });
+      const facts = run?.ended_at && !run.deleted_at ? (await repos.AnalysisRepository.get(`facts:${run.batch_id}`)).data : null;
+      const local = !draft.recommendations?.length && draft.requirements && !draft.local_queries_edited
+        ? localAssistantGuidance(draft.requirements, session.selection_context) : null;
+      const displayDraft = local?.recommendations.length ? {
+        ...draft, recommendations: local.recommendations, recommendations_local: true,
+        signal_watch: draft.signal_watch || local.signal_watch,
+      } : draft;
+      return ok({ session, draft: displayDraft, run, facts,
+        needs_local_repair: session.state === 'plan_draft' && needsLocalDraftRepair(draft, session.selection_context) });
     },
     assistantReadiness: async () => ok(await assistantReadiness()),
     stopCapture: handlers.CAPTURE_STOP,
@@ -535,7 +637,8 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
         ? { ...site, auth_status: (await collector.auth.status(site.site_id)).status } : site)));
     },
     results: async (filters) => {
-      const latestRun = (await repos.RunRepository.latest()).data;
+      const allRuns = (await repos.RunRepository.list(true)).data;
+      const latestRun = allRuns.findLast((run) => !run.deleted_at);
       let batchId = filters.batchId || 'latest';
       if (batchId === 'latest') {
         // 尚无采集记录时用不存在的批次占位，保持「本轮」视图与声明一致，不静默退回累计
@@ -550,10 +653,16 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
           ['at_or_below', 'above', 'unavailable'].includes(filters.evidenceBudget) ? filters.evidenceBudget : null;
         if (queryId || budgetGroup) evidence = { batchId, queryId, budgetGroup, ceiling };
       }
-      return services.query.dashboard({ ...filters, batchId, latestBatchId: latestRun?.batch_id || null, evidence });
+      return services.query.dashboard({ ...filters, batchId, latestBatchId: latestRun?.batch_id || null, evidence,
+        excludedBatchIds: allRuns.filter((run) => run.deleted_at).map((run) => run.batch_id) });
     },
     runs: () => repos.RunRepository.list(),
+    visibleFacts: async (batchId) => {
+      const run = (await repos.RunRepository.find(batchId)).data;
+      return run?.deleted_at ? ok(null) : repos.AnalysisRepository.get(`facts:${batchId}`);
+    },
     recoverables: () => repos.RecoverableRepository.list(),
+    deletedCollections: () => repos.AdminRepository.listDeletedCollections(),
     authStatus: (id) => collector.auth.status(id),
     resetSession: () => services.recovery.resetTempSortOff(),
     guide: (siteId) => services.analysis.guide(siteId),

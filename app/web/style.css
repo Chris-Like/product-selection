@@ -818,6 +818,7 @@ input:is([type='radio'], [type='checkbox']) {
   background: var(--surface-selected);
   box-shadow: inset 3px 0 0 var(--color-primary-600);
 }
+.run-list-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; }
 .site-row.attention {
   background: var(--color-danger-bg);
   border-color: var(--color-danger-border);

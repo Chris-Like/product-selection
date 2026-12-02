@@ -389,11 +389,103 @@ await safe('TC-N65', '采集入口互斥，不同命令请求不排队', async (
 await safe('TC-N66', '等待预检时也能停止', async () => {
   const before = (await rt.runs()).data.length;
   const attempt = rt.submit({ type: 'CAPTURE_RUN', batchId: 'fixture-stopped-before-preflight' });
+  const wrongSession = rt.stopCapture({ sessionId: 'unrelated-assistant-session' });
   const stopped = rt.stopCapture();
   const result = await attempt;
   const after = (await rt.runs()).data.length;
-  return { pass: stopped.data.stopped && !result.ok && after === before && !rt.stopCapture().data.stopped,
+  return { pass: !wrongSession.data.stopped && stopped.data.stopped && !result.ok && after === before && !rt.stopCapture().data.stopped,
     evidence: '停止发生在采集器启动前，未创建轮次，预约释放后无需再停止。' };
+});
+
+await safe('TC-N67', '商品明细和采集轮次独立删除与恢复', async () => {
+  const batchId = 'fixture-delete-round';
+  const otherBatchId = 'fixture-keep-round';
+  const endedAt = new Date().toISOString();
+  for (const id of [batchId, otherBatchId]) {
+    await repos.AdminRepository.ensureBatch(id, { keywords: id });
+    await repos.RunRepository.upsert({ batch_id: id, state: 'done', ended_at: endedAt });
+  }
+  const add = (id, batch) => repos.SnapshotRepository.append({
+    snapshot_id: id, title: id, batch_id: batch, site_id: 'taobao', as_of: endedAt, record_status: 'stored',
+  });
+  await add('delete-item', batchId);
+  await add('keep-item', batchId);
+  await add('other-item', otherBatchId);
+  const rows = async (id) => (await rt.results({ batchId: id })).data.rows.map((row) => row.snapshot.snapshot_id);
+  const wrongBatch = await rt.submit({ type: 'SNAPSHOT_DELETE', batchId: otherBatchId, snapshotId: 'delete-item' });
+  const item = await rt.submit({ type: 'SNAPSHOT_DELETE', batchId, snapshotId: 'delete-item' });
+  const afterItem = await rows(batchId);
+  const run = await rt.submit({ type: 'RUN_DELETE', batchId });
+  const afterRun = await rows('all');
+  const hidden = !(await rt.runs()).data.some((row) => row.batch_id === batchId) && (await rows(batchId)).length === 0;
+  const unknown = await rt.submit({ type: 'RESTORE', opId: 'invalid-operation-id' });
+  const restoredRun = await rt.submit({ type: 'RESTORE', opId: run.data.opId });
+  const afterRunRestore = await rows(batchId);
+  const restoredItem = await rt.submit({ type: 'RESTORE', opId: item.data.opId });
+  const afterItemRestore = await rows(batchId);
+  return {
+    pass: !wrongBatch.ok && !unknown.ok && item.ok && run.ok && hidden &&
+      afterItem.join() === 'keep-item' && !afterRun.includes('keep-item') && afterRun.includes('other-item') &&
+      restoredRun.ok && afterRunRestore.join() === 'keep-item' &&
+      restoredItem.ok && afterItemRestore.includes('delete-item') && afterItemRestore.includes('keep-item'),
+    evidence: '跨轮次删除被拒绝，整轮从历史和汇总移除，恢复整轮后单独删除的明细仍可独立恢复。',
+  };
+});
+
+await safe('TC-N68', '永久删除需确认，仅作用于仍在回收区的目标', async () => {
+  const batchId = 'fixture-delete-round';
+  const otherBatchId = 'fixture-keep-round';
+  const deleteItem = () => rt.submit({ type: 'SNAPSHOT_DELETE', batchId, snapshotId: 'delete-item' });
+  const purge = (opId, confirm = true) => rt.submit({ type: 'COLLECTION_PURGE', opId, confirm });
+  const first = (await deleteItem()).data.opId;
+  const refused = await purge(first, false);
+  await rt.submit({ type: 'RESTORE', opId: first });
+  const stale = await purge(first);
+  const second = (await deleteItem()).data.opId;
+  const listed = (await rt.deletedCollections()).data.some((row) => row.opId === second);
+  const item = await purge(second);
+  const remaining = (await repos.SnapshotRepository.findByBatch(batchId)).data.map((row) => row.snapshot_id);
+  const runOp = (await rt.submit({ type: 'RUN_DELETE', batchId })).data.opId;
+  const run = await purge(runOp);
+  const reopened = await createRepositories(paths);
+  const itemRestore = await rt.submit({ type: 'RESTORE', opId: second });
+  const runRestore = await rt.submit({ type: 'RESTORE', opId: runOp });
+  return {
+    pass: !refused.ok && !stale.ok && listed && item.ok && remaining.join() === 'keep-item' && run.ok &&
+      !itemRestore.ok && !runRestore.ok && !(await reopened.RunRepository.find(batchId)).data &&
+      (await reopened.SnapshotRepository.findByBatch(batchId)).data.length === 0 &&
+      (await reopened.SnapshotRepository.findByBatch(otherBatchId)).data.length === 1,
+    evidence: '缺少确认与过期入口被拒，单删不影响同轮其他明细，整轮删除在重新读盘后仍生效。',
+  };
+});
+
+await safe('TC-N69', '文件替换暂时失败可重试，重启后中断轮次保留已入库记录', async () => {
+  const batchId = 'fixture-interrupted';
+  const originalRename = fs.promises.rename;
+  let attempts = 0;
+  fs.promises.rename = async (...args) => {
+    if (++attempts === 1) throw Object.assign(new Error('fixture sharing violation'), { code: 'EPERM' });
+    return originalRename(...args);
+  };
+  try {
+    await repos.TaskRepository.set({ state: 'running', ended_at: null, batch_id: batchId });
+  } finally {
+    fs.promises.rename = originalRename;
+  }
+  await repos.RunRepository.upsert({ batch_id: batchId, state: 'running', sites: [{ query_id: 'q:1', status: 'done' }],
+    plan_units: [{ query_id: 'q:1' }, { query_id: 'q:2' }] });
+  await repos.AdminRepository.ensureBatch(batchId, {});
+  await repos.SnapshotRepository.append({ snapshot_id: 'saved-before-interrupt', batch_id: batchId, record_status: 'stored' });
+  await repos.CommandLogRepository.pending({ commandId: 'interrupted-command', type: 'CAPTURE_RUN', batchId });
+  const reopened = await createRepositories(paths);
+  await createTaskRuntime({ repos: reopened, paths });
+  const run = (await reopened.RunRepository.find(batchId)).data;
+  const task = (await reopened.TaskRepository.get()).data;
+  return {
+    pass: attempts === 2 && run.state === 'partial' && run.stored === 1 && Boolean(run.ended_at) &&
+      task.state === 'partial' && run.sites[1].status === 'failed' && (await reopened.CommandLogRepository.listPending()).data.length === 0,
+    evidence: 'EPERM 后重试写入；重启结束遗留任务，保留已有记录且不重采。',
+  };
 });
 
 /* ---------- 汇总 ---------- */

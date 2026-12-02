@@ -11,7 +11,7 @@ export const REPOSITORY_CONTRACT = Object.freeze({
   SessionRepository: ['getTempSortOff', 'setTempSortOff'],
   RecoverableRepository: ['put', 'list', 'latest', 'markRestored'],
   CommandLogRepository: ['pending', 'done', 'findDone', 'listPending', 'removePending'],
-  AdminRepository: ['ensureBatch', 'listBatches', 'listBusinessKeys', 'moveToTrash', 'restoreFromTrash', 'getPageState', 'setPageState'],
+  AdminRepository: ['ensureBatch', 'listBatches', 'listBusinessKeys', 'moveToTrash', 'restoreFromTrash', 'getPageState', 'setPageState', 'listDeletedCollections', 'purgeDeletedCollection'],
   AnalysisRepository: ['get', 'set', 'list'],
 });
 

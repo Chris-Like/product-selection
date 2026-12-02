@@ -10,7 +10,16 @@
 
 ## 快速启动
 
-在项目根目录中运行。使用 Node.js 20 或更高版本及 npm。
+先安装 Node.js 20.12 或更新版本（含 npm），然后在项目根目录双击相应脚本。
+
+| 系统 | 启动脚本 |
+| --- | --- |
+| Windows | [Start-Windows.cmd](Start-Windows.cmd) |
+| macOS | [Start-macOS.command](Start-macOS.command) |
+
+脚本会安装缺少的依赖和采集用 Chromium，再用默认浏览器打开智能选品助手。首次安装需要联网。请保持启动窗口打开，按 Ctrl+C 停止本次启动的服务。若 macOS 提示脚本没有执行权限，在项目目录运行 `chmod +x Start-macOS.command` 后再双击。
+
+也可以在项目目录手动启动。
 
 ```bash
 npm install

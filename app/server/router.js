@@ -156,9 +156,10 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       }
       if (req.method === 'GET' && p === '/api/sites') return reply(res, await runtime.sites());
       if (req.method === 'GET' && p === '/api/recoverables') return reply(res, await runtime.recoverables());
+      if (req.method === 'GET' && p === '/api/collection/deleted') return reply(res, await runtime.deletedCollections());
       if (req.method === 'GET' && p === '/api/runs') return reply(res, await runtime.runs());
       if (req.method === 'GET' && p === '/api/intent/guide') return reply(res, await runtime.guide(u.searchParams.get('siteId') || 'taobao'));
-      if (req.method === 'GET' && p === '/api/facts') return reply(res, await runtime.analysisGet(`facts:${u.searchParams.get('batchId') || ''}`));
+      if (req.method === 'GET' && p === '/api/facts') return reply(res, await runtime.visibleFacts(u.searchParams.get('batchId') || ''));
       if (req.method === 'GET' && p === '/api/intent') return reply(res, await runtime.analysisGet(`intent:${u.searchParams.get('batchId') || ''}`));
       if (req.method === 'GET' && p === '/api/plan') return reply(res, await runtime.analysisGet(`plan:${u.searchParams.get('batchId') || ''}`));
       if (req.method === 'GET' && p === '/api/research/latest') return reply(res, await runtime.activeResearch());
@@ -195,7 +196,9 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       if (req.method === 'POST' && p === '/api/professional-plan/draft') return reply(res, await runtime.submit({ ...body, type: 'PRO_PLAN_DRAFT' }));
       if (req.method === 'POST' && p === '/api/professional-plan/confirm') return reply(res, await runtime.submit({ ...body, type: 'PRO_PLAN_CONFIRM' }));
       if (req.method === 'POST' && p === '/api/workbench-capture') return reply(res, await runtime.submit({ expectedPlanId: body.expectedPlanId, type: 'WORKBENCH_CAPTURE' }));
-      if (req.method === 'POST' && p === '/api/capture/stop') return reply(res, runtime.stopCapture());
+      if (req.method === 'POST' && p === '/api/capture/stop') {
+        return reply(res, runtime.stopCapture({ sessionId: body.sessionId }));
+      }
 
       if (req.method === 'POST' && p === '/api/command' && !['ASSISTANT_CAPTURE', 'GUIDED_PLAN_STAGE', 'PROVIDER_RESEARCH_SAVE', 'PROVIDER_RESEARCH_DISPLAY',
         'AGENT_RESEARCH_START', 'AGENT_RESEARCH_GUIDANCE', 'AGENT_RESEARCH_ANSWER'].includes(body.type)) return reply(res, await runtime.submit(body));
@@ -221,8 +224,11 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
         'POST /api/marker': 'MARKER_SET',
         'POST /api/decision': 'DECISION_STATE',
         'POST /api/restore': 'RESTORE',
+        'POST /api/collection/purge': 'COLLECTION_PURGE',
         'POST /api/clear': 'CLEAR_ALL',
         'POST /api/undo': 'UNDO',
+        'POST /api/snapshot/delete': 'SNAPSHOT_DELETE',
+        'POST /api/run/delete': 'RUN_DELETE',
         'POST /api/temp-sort': 'TEMP_SORT_OFF',
       }[`${req.method} ${p}`];
       if (direct) return reply(res, await runtime.submit({ ...body, type: direct }));

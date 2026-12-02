@@ -7,10 +7,11 @@ export function createQueryService({ snapshots, events, settings, session, admin
   async function dashboard(filters = {}) {
     const cfg = (await settings.get()).data;
     const tempOff = await session.getTempSortOff();
-    const every = (await snapshots.listAll()).data || [];
-    const batches = (await admin.listBatches()).data || [];
+    const excluded = new Set(filters.excludedBatchIds || []);
+    const every = ((await snapshots.listAll()).data || []).filter((row) => !excluded.has(row.batch_id));
+    const batches = ((await admin.listBatches()).data || []).filter((batch) => !excluded.has(batch.batch_id));
     const requested = filters.batchId && filters.batchId !== 'all' ? filters.batchId : null;
-    const scoped = requested ? ((await snapshots.findByBatch(requested)).data || []) : every;
+    const scoped = requested ? (excluded.has(requested) ? [] : ((await snapshots.findByBatch(requested)).data || [])) : every;
 
     const rows = [];
     for (const s of scoped) {

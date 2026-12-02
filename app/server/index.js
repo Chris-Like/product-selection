@@ -13,8 +13,6 @@ export async function startServer({ port = Number(process.env.AUTO_PICK_PORT || 
   await cleanAbandonedAuthSnapshots(paths.authDir);
   const runtime = await createTaskRuntime({ repos, paths });
   const agentToken = randomUUID();
-  // 仅供同机 Skill 读取；令牌不经网页 API 返回，因此普通页面无法伪造模型回写。
-  await fs.writeFile(paths.agentBridgeFile, JSON.stringify({ port, token: agentToken }), { encoding: 'utf8', mode: 0o600 });
   const router = createRouter({ runtime, paths, sessionToken: randomUUID(), agentToken });
   const server = http.createServer((req, res) => {
     Promise.resolve(router(req, res)).catch(() => {
@@ -26,6 +24,14 @@ export async function startServer({ port = Number(process.env.AUTO_PICK_PORT || 
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
   });
+  port = server.address().port;
+  // 成功占用端口后再写同机 Skill 的令牌，避免启动失败覆盖正在运行的服务。
+  try {
+    await fs.writeFile(paths.agentBridgeFile, JSON.stringify({ port, token: agentToken }), { encoding: 'utf8', mode: 0o600 });
+  } catch (error) {
+    server.close();
+    throw error;
+  }
   server.once('close', async () => {
     try {
       const current = JSON.parse(await fs.readFile(paths.agentBridgeFile, 'utf8'));

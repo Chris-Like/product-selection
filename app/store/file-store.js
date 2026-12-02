@@ -5,6 +5,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ok, err } from '../core/shared/result.js';
 import { DEFAULT_SETTINGS, SCHEMA_VERSION, RECORD_STATUS } from '../core/shared/types.js';
 import { configureAllowedHosts } from '../core/shared/guard.js';
@@ -83,10 +84,18 @@ export function createFileStore({ paths }) {
 
   function persist() {
     syncHosts();
-    writeChain = writeChain.then(async () => {
+    writeChain = writeChain.catch(() => undefined).then(async () => {
       const tmp = `${paths.storeFile}.tmp`;
       await fs.promises.writeFile(tmp, JSON.stringify(db, null, 2), 'utf8');
-      await fs.promises.rename(tmp, paths.storeFile);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await fs.promises.rename(tmp, paths.storeFile);
+          break;
+        } catch (error) {
+          if (attempt >= 4 || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+          await delay(50 * 2 ** attempt);
+        }
+      }
     });
     return writeChain;
   }
@@ -246,7 +255,71 @@ export function createFileStore({ paths }) {
     },
   };
 
+  function deletedCollection(opId) {
+    const op = db.kv[K.recoverable(opId)];
+    if (!op?.batch_id || op.restored_at || !['run', 'undo'].includes(op.kind)) return null;
+    const batchId = op.batch_id;
+    const run = db.kv[K.run(batchId)];
+    const wholeRun = op.kind === 'run';
+    if (wholeRun && (!run?.ended_at || !run.deleted_at || run.delete_op_id !== opId)) return null;
+    const targetKey = K.snap(batchId, op.target_refs[0]);
+    const snapshot = db.kv[targetKey];
+    if (!wholeRun && (run?.deleted_at || snapshot?.record_status !== RECORD_STATUS.UNDONE)) return null;
+    const meta = db.kv[K.batch(batchId)];
+    const keywords = meta?.keywords ?? run?.keywords;
+    const title = wholeRun ? (Array.isArray(keywords) ? keywords.join('、') : keywords) : snapshot.title;
+    return { op, batchId, wholeRun, targetKey, title };
+  }
+
   const AdminRepository = {
+    async listDeletedCollections() {
+      return ok((db.kv[K.idxRecoverable] || []).map(deletedCollection).filter(Boolean)
+        .map(({ op, wholeRun, title }) => ({ opId: op.op_id, kind: wholeRun ? 'run' : 'item', title, deletedAt: op.created_at }))
+        .reverse());
+    },
+    async purgeDeletedCollection(opId) {
+      const target = deletedCollection(opId);
+      if (!target) return err('STALE_WRITE', '这条记录已恢复、已永久删除或暂时不可操作', '刷新后重新选择');
+      const { op, batchId, wholeRun, targetKey } = target;
+      const batchIndex = K.idxBatch(batchId);
+      const batchKeys = db.kv[batchIndex] || [];
+      const keys = wholeRun ? batchKeys : [targetKey];
+      const ids = new Set();
+      for (const key of keys) {
+        const snapshot = db.kv[key];
+        if (!snapshot) continue;
+        ids.add(snapshot.snapshot_id);
+        delete db.kv[K.refSnap(snapshot.snapshot_id)];
+        delete db.kv[key];
+        if (snapshot.fingerprint_id) {
+          const index = K.idxFp(snapshot.fingerprint_id);
+          const remaining = (db.kv[index] || []).filter((entry) => entry !== key);
+          if (remaining.length) db.kv[index] = remaining;
+          else delete db.kv[index];
+        }
+      }
+      if (wholeRun) {
+        delete db.kv[batchIndex];
+        delete db.kv[K.run(batchId)];
+        delete db.kv[K.batch(batchId)];
+        delete db.kv[`analysis:facts:${batchId}`];
+        delete db.kv[`analysis:counterexample:${batchId}`];
+        db.kv[K.idxRuns] = (db.kv[K.idxRuns] || []).filter((id) => id !== batchId);
+        db.kv[K.idxBatches] = (db.kv[K.idxBatches] || []).filter((id) => id !== batchId);
+      } else {
+        db.kv[batchIndex] = batchKeys.filter((key) => key !== targetKey);
+        const assessmentKey = `analysis:counterexample:${batchId}`;
+        if (db.kv[assessmentKey]?.observation_ids?.some((id) => ids.has(id))) delete db.kv[assessmentKey];
+      }
+      db.kv[K.idxRecoverable] = (db.kv[K.idxRecoverable] || []).filter((id) => {
+        const entry = db.kv[K.recoverable(id)];
+        const affected = id === opId || (entry?.kind === 'undo' && entry.target_refs.some((target) => ids.has(target)));
+        if (affected) delete db.kv[K.recoverable(id)];
+        return !affected;
+      });
+      await persist();
+      return ok({ batchId, kind: op.kind });
+    },
     async ensureBatch(batchId, meta) {
       const key = K.batch(batchId);
       if (!db.kv[key]) await set(key, { batch_id: batchId, ...meta });
@@ -390,9 +463,9 @@ export function createFileStore({ paths }) {
       await set(K.run(id), { ...prev, ...record, batch_id: id });
       return ok(id);
     },
-    async list() {
+    async list(includeDeleted = false) {
       const ids = db.kv[K.idxRuns] || [];
-      return ok(ids.map((id) => db.kv[K.run(id)]).filter(Boolean));
+      return ok(ids.map((id) => db.kv[K.run(id)]).filter((run) => run && (includeDeleted || !run.deleted_at)));
     },
     async latest() {
       const list = (await this.list()).data;

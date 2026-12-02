@@ -47,7 +47,7 @@ description: 个人自用选品台。启动本机页面、维护采集站点与�
    若执行返回 `setup`，本轮还未开始，草案保持原样。请用户按链接完成设置后说「继续」，然后沿用本次明确授权提交同一份草案。部分完成时同时说明已有观察和未完成的查询。没有有效样本时，不给商品判断。
    用 `facts.queries` 对照各检索方向，用 `facts.budget` 说明预算内、超预算、缺价格分别有多少条。保留「页面展示价」和「观察条数」的口径。同一商品可能出现在多条查询里，不能用观察条数代替独立商品数。
    若用户从网页开始采集，回到对话后通过 `session <sessionId>` 读取本轮进度和事实，使用已存在的结果。
-   需要保存反例时，先用 `counterexample <batchId>` 读取本轮证伪条件和观察 ID。使用 `save-counterexample '<JSON>'` 提交 `batchId / expectedVersion / falsifierId / status / observationIds / explanation`，首次版本传 0，否则用返回的 `assessment.version`。有实际反例用 `supported` 并引用本轮观察。证据不足用 `insufficient` 且观察 ID 留空。未设条件用 `no_falsifier`、`falsifierId: null` 且观察 ID 留空。由用户判断证据能否推翻方向。
+   需要保存反例时，先用 `counterexample <batchId>` 读取本轮证伪条件和观察 ID。使用 `save-counterexample '<JSON>'` 提交 `batchId / expectedVersion / falsifierId / status / observationIds / explanation`，首次版本传 0，否则用返回的顶层 `version`。有实际反例用 `supported` 并引用本轮观察。证据不足用 `insufficient` 且观察 ID 留空。未设条件用 `no_falsifier`、`falsifierId: null` 且观察 ID 留空。由用户判断证据能否推翻方向。
 
 `next` 用于领取遗留的待处理任务；`session <sessionId>` 用于在丢失上下文后读取任务状态。宿主自行根据回答组织下一问与草案，必须标明未知项、采集范围和反例，不把探索性判断说成市场事实。
 

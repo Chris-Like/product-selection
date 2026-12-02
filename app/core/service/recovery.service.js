@@ -24,6 +24,7 @@ export function createRecoveryService({ snapshots, events, recoverable, settings
       inverse_params: { prevStatus: RECORD_STATUS.STORED },
       created_at: now(),
       command_id: command.commandId,
+      ...(command.batchId && { batch_id: command.batchId }),
     };
     await recoverable.put(op);
     const r = await snapshots.softDelete(target, op.op_id);
@@ -33,7 +34,7 @@ export function createRecoveryService({ snapshots, events, recoverable, settings
   /** 恢复 = 追加 restore 事件 + 重新投影；不复制实体、不覆盖原记录（P4 / H-10）。 */
   async function restore(command) {
     const list = (await recoverable.list()).data || [];
-    const op = list.find((o) => o.op_id === command.opId) || list[list.length - 1];
+    const op = command.opId ? list.find((o) => o.op_id === command.opId) : list.findLast((o) => !o.restored_at);
     if (!op) return failure('STORAGE_FAILED');
     if (!op.restored_at) {
       for (const fpOrId of op.target_refs) {
