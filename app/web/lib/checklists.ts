@@ -1,0 +1,506 @@
+import { el } from './render.js';
+
+const names = { tiktok_shop: 'TikTok Shop', amazon: '亚马逊', ozon: 'Ozon', taobao: '淘宝' };
+const decisions = { investigate: '继续查证', sample: '准备买样', pause: '暂缓', abandon: '放弃' };
+const opportunities = { buyer: '谁会买', trigger: '什么时候会买', alternative: '现在用什么替代', gap: '可能没被满足的需求',
+  next_action: '下一步验证', stop_condition: '什么情况停止' };
+const costs = { target_price: '目标售价', sample_budget: '买样预算', first_order_limit: '首批资金上限', quote: '供应商报价',
+  minimum_order: '起订量', sample_fee: '样品费', lead_time: '交期', shipping: '运费', packaging: '包装',
+  platform_fee: '平台费用', return_loss: '退货损耗', sample_outlay: '实际买样投入', decision_reason: '决定依据' };
+
+function pick(options, value = '') {
+  return el('select', {}, Object.entries(options).map(([key, text]) =>
+    el('option', { value: key, text, selected: key === value })));
+}
+function field(name, value = '', long = false) {
+  const input = el(long ? 'textarea' : 'input', { 'aria-label': name, maxlength: long ? 1000 : 500, ...(long && { rows: 3 }) });
+  input.value = value;
+  return { input, label: el('label', {}, [name, input]) };
+}
+
+function candidateEditor(candidate, write, linkfoxAvailable) {
+  const observation = candidate.observation;
+  const groups = [
+    ['规格与零售价', { spec: '已核对规格', retail_price: '同规格零售价（含币种）' }],
+    ['1688 询价', { supplier_url: '供应商商品链接', supplier_quote: '同规格报价（含币种、数量档）', minimum_order: '起订量', sample_fee: '样品费', shipping: '运费' }],
+    ['买样与放弃条件', { sample_result: '样品实测结果', stop_condition: '什么情况下放弃该候选' }],
+  ];
+  const fields = {};
+  let source;
+  try {
+    const url = new URL(observation?.url);
+    if (['https:', 'http:'].includes(url.protocol)) source = el('a', { href: url.href, target: '_blank', rel: 'noopener noreferrer', text: '打开商品原页' });
+  } catch { /* 暂无商品原页 */ }
+  const site = observation?.site === 'taobao' ? '淘宝' : observation?.site;
+  const sourceLabel = observation?.pageKind === 'PG-2' && site === '淘宝' ? '淘宝搜索样本（展示价仅整数部分）' : site || '站点待核对';
+  const supplierResults = el('div');
+  function showSuppliers(result) {
+    if (!result) return;
+    supplierResults.replaceChildren(
+      el('p', { class: 'hint', text: `${result.tool} · ${result.keyword} · ${new Date(result.queriedAt).toLocaleString('zh-CN')} · 首页面返回 ${result.items.length} 条可核验货源` }),
+      ...(result.items.length ? [el('ul', {}, result.items.map((item) => el('li', {}, [
+        el('a', { href: item.url, target: '_blank', rel: 'noopener noreferrer', text: item.title }),
+        el('p', { class: 'hint', text: [item.supplier || '供应商待核对', item.match,
+          item.price == null ? '批发价待核对' : `展示批发价 ${item.price} ${item.currency}`,
+          item.minimumOrder == null ? '起批量待核对' : `${item.minimumOrder} ${item.unit || ''}起批`].join(' · ') }),
+        item.tiers ? el('p', { text: `价格区间：${item.tiers}` }) : null,
+      ])))] : [el('p', { text: '本次未返回货源。' })]),
+      el('p', { class: 'hint', text: '价格和起批量来自搜索结果。具体 SKU、样品费和运费待核对。' }),
+      ...(result.detail ? [el('details', { open: true }, [
+        el('summary', { text: `货源详情证据 · ${result.detail.offerId}` }),
+        el('a', { href: `https://detail.1688.com/offer/${result.detail.offerId}.html`, text: '打开此货源原页', target: '_blank', rel: 'noopener noreferrer' }),
+        el('p', { class: 'hint', text: `${new Date(result.detail.queriedAt).toLocaleString('zh-CN')} · 商品级属性和价格仅供核对，尚未与零售 SKU 匹配。` }),
+        el('ul', {}, [
+          ...result.detail.attributes.map(({ name, value }) => el('li', { text: `${name}：${value}` })),
+          ...result.detail.tiers.map(({ quantity, price }) => el('li', { text: `${quantity} 件起：${price} CNY（商品级阶梯）` })),
+          ...result.detail.skus.map(({ id, onePiece, listedPrice }) => el('li', { text: `SKU ${id} · 1 件价 ${onePiece ?? '待核对'} · SKU 标示价 ${listedPrice ?? '待核对'}（CNY）` })),
+        ]),
+      ])] : []),
+      ...(result.detailError ? [el('p', { class: 'hint', text: result.detailError })] : []),
+    );
+  }
+  showSuppliers(candidate.sourcing);
+  const retailStatus = el('p', { class: 'hint', role: 'status' });
+  const queryStatus = el('p', { class: 'hint', role: 'status' });
+  const guidance = el('details', { hidden: true }, [el('summary', { text: '自动生成的核验建议' })]);
+  function showPlan(plan, open = false) {
+    if (!plan) return;
+    guidance.hidden = false;
+    guidance.open = open;
+    guidance.replaceChildren(el('summary', { text: '自动生成的核验建议' }),
+      el('p', { class: 'hint', text: plan.source === 'codex' ? 'Codex 建议 · 供执行核对' : `本机规则草案 · ${plan.reason}` }),
+      el('dl', {}, [['规格与价格如何核对', plan.retail], ['询价草稿', plan.inquiry], ['买样怎么验', plan.sample], ['何时放弃', plan.stop]]
+        .flatMap(([label, value]) => [el('dt', { text: label }), el('dd', { text: value })])));
+  }
+  showPlan(candidate.auditPlan);
+  const ref = { batchId: candidate.batchId, snapshotId: candidate.snapshotId };
+  async function auditRetail() {
+    retailStatus.textContent = '正在核对采集记录…';
+    try {
+      const { source, priceBasis, pending } = await write('/api/decision-checklists/audit-retail', ref);
+      retailStatus.textContent = `已核对本机存档 · ${priceBasis} ${source.price ?? '未获取'} · 待核对：${pending.join('、')}`;
+      return true;
+    } catch (error) {
+      retailStatus.textContent = error.message;
+      return false;
+    }
+  }
+  const auto = observation && el('button', { type: 'button', class: 'ghost', text: '自动找货 · 1688', onclick: () => void source1688() });
+  const manual1688 = () => el('p', { class: 'hint' }, [
+    el('a', { href: 'https://www.1688.com/', target: '_blank', rel: 'noopener noreferrer', text: '打开 1688 手动找货' }),
+    observation?.keyword || observation?.title ? ` · 建议搜索：${observation.keyword || observation.title}` : '',
+  ]);
+  async function source1688(includeDetail = false) {
+    if (!auto || auto.disabled) return false;
+    auto.disabled = true;
+    queryStatus.textContent = '正在查询 1688 货源…';
+    try {
+      const result = await write('/api/decision-checklists/sourcing/1688', {
+        ...ref, verifiedSpec: fields.spec.input.value, includeDetail,
+      });
+      showSuppliers(result);
+      connectionNotice.hidden = true;
+      queryStatus.textContent = result.items.length ? '查询结果已保存。' : '平台未返回可用货源。';
+      return true;
+    } catch (error) {
+      connectionNotice.hidden = true;
+      queryStatus.replaceChildren(error.message, ' ', el('a', { href: '/?view=config#connections', target: '_blank', rel: 'noopener', text: '查看第三方连接' }));
+      supplierFallback.replaceChildren(manual1688());
+      return false;
+    } finally {
+      auto.disabled = false;
+    }
+  }
+  const supplierFallback = el('div', {}, linkfoxAvailable === false && observation ? [manual1688()] : []);
+  const connectionNotice = el('p', { class: 'hint', hidden: linkfoxAvailable !== false || !observation }, [
+    '本机还没有 LinkFox 连接，可发起检查。', el('a', { href: '/?view=config#connections', target: '_blank', rel: 'noopener', text: '查看第三方连接' }),
+  ]);
+  const card = el('section', { class: 'candidate-card' }, [
+    el('h3', { text: observation?.title || (observation ? '商品标题未获取' : '原观察已不可见') }),
+    observation ? el('p', { class: 'hint', text: [sourceLabel, observation.shop, observation.observedAt && new Date(observation.observedAt).toLocaleString('zh-CN')].filter(Boolean).join(' · ') })
+      : el('p', { class: 'hint', text: '已填写的核对记录仍可编辑。' }),
+    observation ? el('p', { text: `采集展示价 ${observation.price ?? '待核对'}${observation.priceType ? `（${observation.priceType}）` : ''} · 采集规格 ${observation.spec || '待核对'}` }) : null,
+    source,
+    auto, connectionNotice,
+    auto ? el('p', { class: 'hint', text: '每次查询一页，LinkFox 官方标注约消耗 9 算力。' }) : null,
+    retailStatus, queryStatus, supplierFallback, supplierResults, guidance,
+    ...groups.map(([label, keys]) => {
+      const inputs = Object.entries(keys).map(([key, name]) => {
+        fields[key] = field(name, candidate.fields?.[key]);
+        return fields[key].label;
+      });
+      return el('details', {},
+        [el('summary', { text: label }), ...inputs]);
+    }),
+    el('button', { type: 'button', class: 'ghost', text: '移出对照', onclick: () => {
+      const parent = card.closest('.checklist-editor');
+      card.remove();
+      parent?.dispatchEvent(new Event('candidateschange'));
+    } }),
+  ]);
+  return { card, observation, ref, auditRetail, source1688, showPlan, value: () => ({ ...ref,
+    fields: Object.fromEntries(Object.entries(fields).map(([key, item]) => [key, item.input.value])) }) };
+}
+
+function automaticAudit(candidates, prepareTarget, write) {
+  const retail = el('input', { type: 'checkbox', disabled: !candidates.some(({ observation }) => observation) });
+  const sourcing = el('input', { type: 'checkbox', disabled: retail.disabled });
+  const suggest = el('input', { type: 'checkbox', disabled: retail.disabled });
+  const target = el('input', { type: 'checkbox' });
+  const feedback = el('p', { role: 'status' });
+  const adviceStatus = el('p', { role: 'status' });
+  const limits = el('p', { class: 'hint' });
+  let running = false;
+  async function execute(all) {
+    if (running) return;
+    const visible = candidates.filter(({ card, observation }) => card.isConnected && observation);
+    const steps = [
+      ...(all || retail.checked ? visible.map(({ auditRetail }) => auditRetail) : []),
+      ...(all || sourcing.checked ? visible.map(({ source1688 }) => () => source1688(true)) : []),
+      ...(target.checked ? [prepareTarget()] : []),
+      ...((all || suggest.checked) && visible.length ? [async () => {
+        adviceStatus.textContent = '正在生成核验、询价与买样建议…';
+        try {
+          const plans = await write('/api/decision-checklists/audit-plan', { candidates: visible.map(({ ref }) => ref) });
+          for (const { snapshotId, plan } of plans) visible.find(({ ref }) => ref.snapshotId === snapshotId)?.showPlan(plan, true);
+          adviceStatus.textContent = `已保存 ${plans.length} 份核验建议。`;
+          return plans.length === visible.length;
+        } catch (error) {
+          adviceStatus.textContent = error.message;
+          return false;
+        }
+      }] : []),
+    ];
+    running = true;
+    panel.dispatchEvent(new Event('auditbusy', { bubbles: true }));
+    [full, run, retail, sourcing, target, suggest].forEach((node) => { node.disabled = true; });
+    let completed = 0;
+    try {
+      for (const [index, step] of steps.entries()) {
+        if (!feedback.isConnected) break;
+        feedback.textContent = `正在核对第 ${index + 1} / ${steps.length} 项…`;
+        if (await step()) completed++;
+      }
+      feedback.textContent = steps.length ? `本轮完成 ${completed} / ${steps.length} 项。未完成原因见对应项目。` : '当前没有选中的可核对项目。';
+    } catch (error) {
+      feedback.textContent = error.message;
+    } finally {
+      running = false;
+      panel.dispatchEvent(new Event('auditidle', { bubbles: true }));
+      target.disabled = false;
+      update();
+    }
+  }
+  const run = el('button', { type: 'button', class: 'ghost', text: '运行所选项', disabled: true, onclick: () => void execute(false) });
+  const full = el('button', { type: 'button', text: '一键核对候选', disabled: retail.disabled, onclick: () => void execute(true) });
+  function update() {
+    if (running) return;
+    const count = candidates.filter(({ card, observation }) => card.isConnected && observation).length;
+    retail.disabled = !count;
+    sourcing.disabled = suggest.disabled = full.disabled = !count;
+    run.disabled = !(target.checked || (count && (retail.checked || sourcing.checked || suggest.checked)));
+    limits.textContent = count
+      ? `1688 每款最多查一页和一条货源详情，按官方说明合计约 10 算力/款。` : '';
+  }
+  for (const input of [retail, sourcing, target, suggest]) input.addEventListener('change', update);
+  const panel = el('section', { class: 'checklist-task-card', 'aria-label': '自动核对并回填' }, [
+    el('h3', { text: '自动核对并回填' }),
+    el('div', { class: 'inline-actions' }, [
+      el('label', {}, [retail, ' 核对已采零售观察']),
+      el('label', {}, [sourcing, ' 查询 1688 货源']),
+      el('label', {}, [suggest, ' 生成询价和买样建议']),
+      el('label', {}, [target, ' 查询目标站竞品']),
+    ]), limits, el('div', { class: 'inline-actions' }, [full, run]), feedback, adviceStatus]);
+  return { panel, update };
+}
+
+export async function renderChecklists(container, request, write, seed = {}) {
+  const status = el('p', { role: 'status', text: '正在读取核对清单…' });
+  container.replaceChildren(status);
+  try {
+    const [records, reports, connection] = await Promise.all([
+      request('/api/decision-checklists'), request('/api/provider-research').catch(() => []), request('/api/direct-research/connection').catch(() => null),
+    ]);
+    if (!status.isConnected) return;
+    const history = el('div', { class: 'inline-actions checklist-history' });
+    const editor = el('div', { class: 'checklist-editor' });
+    let stepEvents = new AbortController();
+    let dirty = false;
+    let busy = false;
+    function openRecord(record) {
+      if (busy || (dirty && !window.confirm('当前清单有未保存的修改。确定切换吗？'))) return;
+      draw(record);
+    }
+    function showList() {
+      history.replaceChildren(el('button', { type: 'button', class: 'ghost', text: '新建方向', onclick: () => openRecord({}) }),
+        ...records.map((record) => el('button', { type: 'button', class: 'ghost',
+          text: record.title, onclick: () => openRecord(record) })));
+    }
+    function draw(record, initialStep = 0) {
+      stepEvents.abort();
+      stepEvents = new AbortController();
+      dirty = false;
+      const candidates = (record.candidates || []).map((candidate) => candidateEditor(candidate, write, connection?.linkfox));
+      const title = field('商品方向', record.title);
+      title.input.maxLength = 160;
+      const platform = pick({ '': '待核对', ...names }, record.platform || '');
+      const market = field('目标站点代码', record.market);
+      market.input.placeholder = '例如 US。未知可留空';
+      const reportChoices = { '': '暂不关联报告', ...Object.fromEntries(reports.map((report) =>
+        [report.id, `${names[report.platform] || report.platform} · ${report.market} · ${report.query} · ${report.window}`])) };
+      if (record.report && !reportChoices[record.report.id]) reportChoices[record.report.id] = `${record.report.platform} · ${record.report.market} · ${record.report.window}`;
+      const report = pick(reportChoices, record.report?.id || '');
+      const targetStatus = el('p', { role: 'status' });
+      function prepareTarget() {
+        const selectedPlatform = platform.value;
+        const selectedMarket = market.input.value.trim().toUpperCase();
+        const query = title.input.value.trim();
+        return async function runTarget() {
+          if (!['amazon', 'tiktok_shop', 'ozon'].includes(selectedPlatform) || !selectedMarket || !query || query.length > 80) {
+            targetStatus.textContent = '查询目标站前，请填写商品方向、目标平台和站点代码。';
+            return false;
+          }
+          targetStatus.textContent = '正在查询目标站竞品…';
+          try {
+            const result = await write('/api/direct-research/search', {
+              platform: selectedPlatform, market: selectedMarket, query, limit: 10,
+            });
+            if (!result) {
+              targetStatus.textContent = '目标站返回空结果，未改变报告关联。';
+              return true;
+            }
+            if (!reports.some((item) => item.id === result.id)) reports.unshift(result);
+            const label = `${names[result.platform]} · ${result.market} · ${result.query} · ${result.window}`;
+            if (![...report.options].some((item) => item.value === result.id)) report.append(el('option', { value: result.id, text: label }));
+            const fill = !report.value && platform.value === selectedPlatform && market.input.value.trim().toUpperCase() === selectedMarket;
+            if (fill) {
+              report.value = result.id;
+              dirty = true;
+            }
+            targetStatus.textContent = `${result.tool} · ${result.window} · ${result.coverage || '查询报告已保存'}。${fill ? '已选中新报告，保存清单后生效。' : '已有选择已保留，可手动关联新报告。'}`;
+            return true;
+          } catch (error) {
+            targetStatus.replaceChildren(error.message, ' ', el('a', { href: '/?view=config#connections', target: '_blank', rel: 'noopener', text: '查看基础配置' }));
+            return false;
+          }
+        };
+      }
+      const source = field('补充证据与来源', record.source_note, true);
+      source.input.placeholder = '可记录商品原页、供应商报价来源、日期或试样结果';
+      const decision = pick({ '': '尚未决定', ...decisions }, record.decision || '');
+      const fields = Object.fromEntries(Object.entries({ ...opportunities, ...costs }).map(([key, label]) =>
+        [key, field(label, record.fields?.[key])]));
+      const sceneKeys = ['buyer', 'trigger', 'alternative', 'gap'];
+      const sceneStatus = el('p', { class: 'hint', role: 'status' });
+      const fillScene = el('button', { type: 'button', text: 'AI 一键补全', onclick: async () => {
+        if (sceneKeys.every((key) => fields[key].input.value.trim())) {
+          sceneStatus.textContent = '四项都已有内容，已保留。';
+          return;
+        }
+        const direction = title.input.value.trim();
+        const candidate = candidates.find(({ card, observation }) => card.isConnected && observation);
+        if (!direction && !candidate) {
+          sceneStatus.textContent = '请先填写商品方向，或从商品明细加入候选。';
+          title.input.focus();
+          return;
+        }
+        fillScene.disabled = true;
+        sceneStatus.textContent = '正在生成购买场景…';
+        try {
+          const result = await write('/api/decision-checklists/audit-plan', {
+            title: direction, candidates: candidate ? [candidate.ref] : [],
+          });
+          if (!sceneStatus.isConnected) return;
+          if (title.input.value.trim() !== direction || (candidate && !candidate.card.isConnected)) {
+            sceneStatus.textContent = '商品方向或候选已变化，请按当前内容重新生成。';
+            return;
+          }
+          const plan = result[0]?.plan;
+          if (!plan) throw new Error('没有得到购买场景建议。');
+          let count = 0;
+          for (const key of sceneKeys) {
+            if (plan[key] && !fields[key].input.value.trim()) {
+              fields[key].input.value = plan[key];
+              count++;
+            }
+          }
+          if (count) dirty = true;
+          sceneStatus.textContent = `${plan.source === 'codex' ? 'Codex 建议' : '本机规则草案'} · 补全 ${count} 项，均为待验证假设。`;
+        } catch (error) {
+          sceneStatus.textContent = error.message;
+        } finally {
+          fillScene.disabled = false;
+        }
+      } });
+      const summary = el('p', { class: 'hint', text: record.demand === 'target_market_signal'
+        ? `已关联目标站点报告，可用于核对供给${record.report?.sales_signal ? '和有口径的成交线索' : ''}。细分需求仍待验证。`
+        : record.report?.scope === 'reference' ? '关联报告仅供规格或找货参考。目标站点需求待验证。' : '目标站点需求待验证。' });
+      const save = el('button', { type: 'button', text: '保存核对清单', onclick: async () => {
+        busy = true;
+        save.disabled = true;
+        try {
+          const saved = await write('/api/decision-checklists', {
+            id: record.id, expectedVersion: record.version || 0, title: title.input.value, platform: platform.value,
+            market: market.input.value, sourceNote: source.input.value, decision: decision.value, reportId: report.value,
+            fields: Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, value.input.value])),
+            candidates: candidates.filter(({ card }) => card.isConnected).map(({ value }) => value()),
+          });
+          const index = records.findIndex(({ id }) => id === saved.id);
+          if (index < 0) records.unshift(saved);
+          else records[index] = saved;
+          showList();
+          draw(saved, step);
+          editor.querySelector('.checklist-actions button:last-child').focus();
+          status.textContent = '核对清单已保存。';
+        } catch (error) { status.textContent = error.message; }
+        finally { busy = false; save.disabled = false; }
+      } });
+      const reportLink = record.report && el('a', {
+        href: `/?report=${encodeURIComponent(record.report.id)}#${({ tiktok_shop: 'tiktok_shop', amazon: 'amazon', ozon: 'ozon' })[record.report.platform] || 'retail-research'}`,
+        text: '打开已关联报告',
+      });
+      const evidenceLabel = record.demand === 'target_market_signal'
+        ? record.report?.sales_signal ? '目标站点供给及有口径的成交线索' : '目标站点供给线索'
+        : record.report?.scope === 'reference' ? '规格与找货参考' : '尚未关联可核对的报告';
+      const nextHint = record.demand === 'target_market_signal'
+        ? '核对同规格竞品、用户使用场景和替代品，记录会推翻这个方向的证据。'
+        : '先在目标站点找可核对的商品或用户需求，再核对同规格货源。';
+      let step = initialStep;
+      const comparison = el('div');
+      const audit = automaticAudit(candidates, prepareTarget, write);
+      const reportFields = el('details', {}, [el('summary', { text: '管理报告关联与证据备注' }),
+        el('div', { class: 'professional-plan-form' }, [el('label', {}, ['关联调研报告', report]), source.label])]);
+      const stageNames = ['选方向', '核对证据', '记决定'];
+      const headings = stageNames.map((name) => el('h2', { text: name, tabindex: '-1' }));
+      const panels = [
+        el('section', { class: 'checklist-step' }, [
+          headings[0],
+          el('div', { class: 'professional-plan-form' }, [title.label]),
+          comparison,
+          el('details', {}, [el('summary', { text: '补充购买场景（可选）' }),
+            el('div', { class: 'inline-actions' }, [fillScene, sceneStatus]),
+            el('div', { class: 'professional-plan-form' }, sceneKeys.map((key) => fields[key].label))]),
+        ]),
+        el('section', { class: 'checklist-step' }, [
+          headings[1],
+          el('div', { class: 'professional-plan-form checklist-market' }, [el('label', {}, ['目标平台', platform]), market.label]),
+          audit.panel, targetStatus, summary, reportLink, reportFields,
+          ...(candidates.length ? [el('section', { 'aria-label': '候选对照' }, [
+            el('h3', { text: '候选商品' }),
+            el('div', { class: 'candidate-grid' }, candidates.map(({ card }) => card)),
+          ])] : []),
+        ]),
+        el('section', { class: 'checklist-step' }, [
+          headings[2],
+          el('p', { class: 'hint', text: `现有依据：${evidenceLabel}` }),
+          el('div', { class: 'professional-plan-form' }, [
+            el('label', {}, ['我的决定', decision]), fields.next_action.label, fields.stop_condition.label, fields.decision_reason.label,
+          ]),
+          !record.fields?.next_action ? el('button', { type: 'button', class: 'ghost', text: '填入下一步核对建议', onclick: () => {
+            if (!fields.next_action.input.value.trim()) fields.next_action.input.value = nextHint;
+            dirty = true;
+            fields.next_action.input.focus();
+          } }) : null,
+          el('details', {}, [el('summary', { text: '补充试单预算与成本（可选）' }),
+            el('div', { class: 'professional-plan-form' }, Object.keys(costs).filter((key) => key !== 'decision_reason').map((key) => fields[key].label))]),
+        ]),
+      ];
+      const nav = stageNames.map((name, index) => el('button', { type: 'button', class: 'ghost', text: `${index + 1}. ${name}`, onclick: () => showStep(index) }));
+      const back = el('button', { type: 'button', class: 'ghost', text: '上一步', onclick: () => showStep(step - 1) });
+      const next = el('button', { type: 'button', text: '下一步', onclick: () => showStep(step + 1) });
+      function showStep(index, focus = true) {
+        step = index;
+        panels.forEach((panel, n) => { panel.hidden = n !== index; });
+        nav.forEach((button, n) => {
+          if (n === index) button.setAttribute('aria-current', 'step');
+          else button.removeAttribute('aria-current');
+        });
+        back.hidden = index === 0;
+        next.hidden = index === panels.length - 1;
+        if (!next.hidden) next.textContent = `下一步：${stageNames[index + 1]}`;
+        if (focus) headings[index].focus();
+      }
+      function renderComparison() {
+        const rows = candidates.filter(({ card }) => card.isConnected);
+        comparison.replaceChildren(...(rows.length ? [el('div', { class: 'checklist-table-wrap' }, [
+          el('table', { 'aria-label': '候选商品对照' }, [
+            el('thead', {}, [el('tr', {}, ['候选商品', '采集展示价', '已核对规格', '同规格零售价', '已核对货源报价']
+              .map((label) => el('th', { scope: 'col', text: label })))]),
+            el('tbody', {}, rows.map(({ observation, value, card }) => {
+              const current = value().fields;
+              const price = observation?.price;
+              const searchCard = ['taobao', '淘宝'].includes(observation?.site) && observation.pageKind === 'PG-2';
+              return el('tr', {}, [
+                el('th', { scope: 'row' }, [el('button', { type: 'button', class: 'product-link', text: observation?.title || '候选商品', onclick: () => {
+                  showStep(1);
+                  const detail = card.querySelector('details');
+                  detail.open = true;
+                  detail.querySelector('input').focus();
+                } })]),
+                el('td', { text: price == null ? '未获取' : `${price}${searchCard ? '（整数部分）' : ''}` }),
+                el('td', { text: current.spec || '待核对' }),
+                el('td', { text: current.retail_price || '待核对' }),
+                el('td', { text: current.supplier_quote || '待核对' }),
+              ]);
+            })),
+          ]),
+        ])] : [el('p', { class: 'hint', text: '还没有候选商品。也可以先保存方向，或从商品明细勾选候选加入对照。' })]));
+      }
+      editor.oninput = (event) => {
+        dirty = true;
+        if (event.target.closest('.candidate-card')) renderComparison();
+      };
+      editor.addEventListener('candidateschange', () => { dirty = true; renderComparison(); audit.update(); }, { signal: stepEvents.signal });
+      editor.addEventListener('auditbusy', () => { busy = save.disabled = true; }, { signal: stepEvents.signal });
+      editor.addEventListener('auditidle', () => { busy = save.disabled = false; }, { signal: stepEvents.signal });
+      editor.replaceChildren(el('nav', { class: 'checklist-steps', 'aria-label': '核对清单步骤' }, nav), ...panels,
+        el('div', { class: 'inline-actions checklist-actions' }, [back, next, save]));
+      showStep(step, false);
+      renderComparison();
+      audit.update();
+    }
+    showList();
+    status.textContent = '';
+    container.replaceChildren(history, editor, status);
+    draw(seed.title ? seed : records[0] || {});
+  } catch (error) { status.textContent = error.message; }
+}
+
+export function counterexampleEditor(batchId, request, write) {
+  const content = el('div');
+  const detail = el('details', {}, [el('summary', { text: '证伪条件与反例' }), content]);
+  detail.addEventListener('toggle', async () => {
+    if (!detail.open || content.childNodes.length) return;
+    const status = el('p', { role: 'status', text: '正在读取本轮证据…' });
+    content.append(status);
+    try {
+      const { falsifier, assessment, observations, version: latestVersion } = await request(`/api/counterexample?batchId=${encodeURIComponent(batchId)}`);
+      let version = latestVersion;
+      if (!falsifier) { status.textContent = '本轮未设定证伪条件。'; return; }
+      const state = pick({ insufficient: '本轮无足够证据核对', supported: '有证据的反例' }, assessment?.status || 'insufficient');
+      const explanation = field('反例说明', assessment?.explanation, true);
+      const options = el('select', { multiple: true, size: 5, 'aria-label': '本轮观察' },
+        observations.filter((row) => row.id).map((row) => el('option', {
+          value: row.id, text: `${row.title || '未获取标题'} · ${row.id}`, selected: assessment?.observation_ids.includes(row.id),
+        })));
+      const evidence = el('label', {}, ['引用本轮观察（可多选）', options]);
+      evidence.hidden = state.value !== 'supported';
+      state.addEventListener('change', () => { evidence.hidden = state.value !== 'supported'; });
+      content.replaceChildren(el('p', { text: falsifier.text }), el('label', {}, ['核对状态', state]), evidence,
+        explanation.label, el('button', { type: 'button', text: '保存核对结果', onclick: async (event) => {
+          const button = event.currentTarget;
+          button.disabled = true;
+          try {
+            const saved = await write('/api/counterexample', { batchId, expectedVersion: version, falsifierId: falsifier.id, status: state.value,
+              observationIds: state.value === 'supported' ? Array.from(options.selectedOptions, (item) => item.value) : [],
+              explanation: explanation.input.value });
+            version = saved.assessment.version;
+            status.textContent = '核对结果已保存。';
+          } catch (error) { status.textContent = error.message; }
+          finally { button.disabled = false; }
+        } }), status);
+      status.textContent = '';
+    } catch (error) { status.textContent = error.message; }
+  });
+  return detail;
+}

@@ -5,19 +5,22 @@
   "type": "module",
   "description": "个人自用选品台：Agent Skill / Plugin 包 + 本机 Web 页面 + Playwright 自动采集",
   "scripts": {
-    "start": "node skills/auto-pick-studio/scripts/start.mjs",
-    "capture": "node skills/auto-pick-studio/scripts/capture.mjs",
-    "status": "node skills/auto-pick-studio/scripts/status.mjs",
-    "test": "node --test tests/unit/*.test.js",
-    "test:e2e": "node tests/e2e/tc-n-runner.mjs",
-    "check": "node tools/selftest.mjs",
-    "probe": "node tools/field-probe.mjs"
+    "start": "node --import tsx skills/auto-pick-studio/scripts/start.ts",
+    "capture": "node --import tsx skills/auto-pick-studio/scripts/capture.ts",
+    "status": "node --import tsx skills/auto-pick-studio/scripts/status.ts",
+    "test": "node --import tsx tools/test.ts",
+    "test:e2e": "node --import tsx tests/e2e/tc-n-runner.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "check": "npm run typecheck && node --import tsx tools/selftest.ts",
+    "probe": "node --import tsx tools/field-probe.ts"
   },
   "optionalDependencies": {
     "playwright": "1.64.0"
   },
   "dependencies": {
     "echarts": "6.1.0",
-    "read-excel-file": "^9.3.20"
+    "read-excel-file": "^9.3.20",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3"
   }
 }

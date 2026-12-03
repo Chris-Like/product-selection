@@ -1,7 +1,7 @@
 {
   "name": "auto-pick-studio",
   "displayName": "选品台",
-  "entry": "skills/auto-pick-studio/scripts/start.mjs",
+  "entry": "skills/auto-pick-studio/scripts/start.ts",
   "url": "http://127.0.0.1:17860/",
   "bind": "127.0.0.1",
   "localOnly": true,

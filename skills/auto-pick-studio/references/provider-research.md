@@ -39,7 +39,7 @@
 }
 ```
 
-用 `node skills/auto-pick-studio/scripts/guide.mjs import-research data/provider-report.json` 导入，并把返回的 `workbench_url` 发给用户。缺失的指标使用 `null`，保留商品 ID 或来源链接。空结果用自然语言报告，无须导入。外部数据记录为宿主回传，来源指标未经本项目独立核验。
+用 `node --import tsx skills/auto-pick-studio/scripts/guide.ts import-research data/provider-report.json` 导入，并把返回的 `workbench_url` 发给用户。缺失的指标使用 `null`，保留商品 ID 或来源链接。空结果用自然语言报告，无须导入。外部数据记录为宿主回传，来源指标未经本项目独立核验。
 
 从网页发起时，必须原样回传请求里的 `request_id`，网页据此识别本轮结果。使用工具实际返回的窗口与口径。若工具不支持请求窗口，记录实际窗口。窗口不存在或工具未说明时填写「未知」。`sales_basis` 可填写「过去 7 天商品销量」一类的具体定义。只有数据源明确标记为估算时将 `sales_is_estimate` 记为 `true`，明确标记为实测时记为 `false`。其余情况留空。搜索样本只说明本次检索所见，覆盖未知时说明缺口。
 

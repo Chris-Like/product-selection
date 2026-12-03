@@ -27,12 +27,14 @@
       <a href="#tasks" data-workspace-link="tasks" aria-current="page">选品任务</a>
       <a href="#results" data-workspace-link="results">商品结果</a>
       <a href="#checklists" data-workspace-link="checklists">选品核对清单</a>
+      <a href="#todos" data-workspace-link="todos">待办列表</a>
       <span class="workspace-nav-label">跨境</span>
       <a href="#amazon" data-workspace-link="amazon">亚马逊</a>
       <a href="#tiktok_shop" data-workspace-link="tiktok_shop">TikTok Shop</a>
       <a href="#ozon" data-workspace-link="ozon">Ozon</a>
       <span class="workspace-nav-label">国内</span>
       <a href="#taobao" data-workspace-link="taobao">淘宝</a>
+      <a href="#1688" data-workspace-link="1688">1688</a>
       <a href="#pinduoduo" data-workspace-link="pinduoduo">拼多多</a>
       <a href="#douyin" data-workspace-link="douyin">抖音</a>
       <a href="#xiaohongshu" data-workspace-link="xiaohongshu">小红书</a>
@@ -42,7 +44,7 @@
     </nav>
     <div class="workspace-content">
     <div class="page-heading">
-      <h1 id="workspace-title">专业工作台</h1>
+      <h1 id="workspace-title" tabindex="-1">专业工作台</h1>
       <div class="workspace-state" aria-label="本机状态">
         <span id="service-state" class="state-chip">正在连接本机服务…</span>
         <span id="task-chip" class="state-chip">待运行</span>
@@ -61,9 +63,11 @@
 
       <section id="connections" class="card">
         <h2>第三方连接</h2>
-        <p class="hint">查商品时沿用本机 Codex 的连接，查询可能消耗服务商额度。</p>
+        <p class="hint">各数据源使用自己的连接，查询可能消耗服务商额度。</p>
         <h3>LinkFox</h3>
-        <p class="hint">亚马逊和 Ozon 暂无可用的免密钥连接。<a href="https://wiki.linkfox.com/integrations/codex" target="_blank" rel="noopener noreferrer">LinkFox 接入说明</a></p>
+        <p id="linkfox-connection" role="status"></p>
+        <p class="hint">1688、亚马逊和 Ozon 的站内直查需要本机服务获得 LinkFox 凭据。Codex 的登录状态和 1688 网页登录状态分别属于各自的服务。<a href="https://wiki.linkfox.com/integrations/codex" target="_blank" rel="noopener noreferrer">LinkFox 接入说明</a></p>
+        <button id="check-linkfox-connection" class="ghost" type="button">检查 LinkFox 连接</button>
         <h3>FastMoss</h3>
         <p class="hint">查 TikTok Shop 的热销商品和趋势。</p>
         <p id="fastmoss-connection" role="status"></p>
@@ -107,6 +111,14 @@
     <section id="panel-workbench" class="panel" aria-labelledby="tab-workbench">
       <section id="selection-profile" class="card" data-workspace-view="profile" hidden></section>
       <section id="decision-checklists" class="card" data-workspace-view="checklists" hidden></section>
+      <section class="card" data-workspace-view="todos" hidden>
+        <form id="todo-form" class="inline-actions">
+          <label>新增待办 <input name="title" maxlength="180" required placeholder="例如：核对支架承重"></label>
+          <button type="submit">添加</button>
+        </form>
+        <p id="todo-status" role="status" class="hint"></p>
+        <ul id="todo-list" class="list"></ul>
+      </section>
       <section id="tasks" data-workspace-view="tasks">
       <section id="linked-task" class="card linked-task" aria-labelledby="linked-task-title" hidden>
         <h2 id="linked-task-title">助手选品任务</h2>
@@ -206,6 +218,16 @@
 
       <section id="retail-research" class="card" data-workspace-view="retail-research" hidden>
         <h2>导入平台候选</h2>
+        <div id="retail-web" hidden>
+          <h3>网页采集</h3>
+          <p><a id="retail-web-config" href="/?view=config">去基础配置登录</a></p>
+          <form id="retail-web-form" class="professional-plan-form">
+            <label>网页采集搜索词<input name="query" maxlength="800" required placeholder="搜索词或商品原页链接"></label>
+            <div class="inline-actions"><button type="submit">采集这个平台</button></div>
+          </form>
+          <p id="retail-web-status" role="status" class="hint"></p>
+          <div class="list" data-reports="retail_web"></div>
+        </div>
         <div id="retail-search">
         <h3>淘宝联盟查询</h3>
         <p><a href="#config" data-workspace-link="config">在基础配置管理淘宝联盟连接</a></p>

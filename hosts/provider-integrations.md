@@ -33,4 +33,4 @@ TikTok Shop 页点「查商品」时，选品台通过本机 Codex CLI 后台调
 
 ## 本机回传
 
-先启动选品台，再按 [外部数据工作流](../skills/auto-pick-studio/references/provider-research.md) 运行 `guide.mjs import-research`。项目检入的是连接示例、宿主调用流程与结果回传代码。各账户的安装、OAuth 和 API Key 在宿主中完成。报告与淘宝采集批次分别展示。
+先启动选品台，再按 [外部数据工作流](../skills/auto-pick-studio/references/provider-research.md) 运行 `guide.ts import-research`。项目检入的是连接示例、宿主调用流程与结果回传代码。各账户的安装、OAuth 和 API Key 在宿主中完成。报告与淘宝采集批次分别展示。
