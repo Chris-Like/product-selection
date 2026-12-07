@@ -488,6 +488,29 @@ await safe('TC-R03', '文件替换暂时失败可重试，重启后中断轮次�
   };
 });
 
+await safe('TC-R04', '清空与恢复同步更新当前生效计划', async () => {
+  const draft = await rt.submit({ type: 'PRO_PLAN_DRAFT', queries: ['清空验证'] });
+  if (!draft.ok) return { pass: false, evidence: draft.message };
+  const confirmed = await rt.submit({ type: 'PRO_PLAN_CONFIRM', expectedVersion: draft.data.version });
+  if (!confirmed.ok) return { pass: false, evidence: confirmed.message };
+  const batchId = confirmed.data.plan.batch_id;
+  const legacy = { op_id: 'fixture-legacy-clear', kind: 'clear', created_at: confirmed.data.plan.as_of };
+  await repos.RecoverableRepository.put(legacy);
+  const legacyHidden = (await rt.effectivePlan()).data === null;
+  await repos.RecoverableRepository.markRestored(legacy.op_id);
+  const before = (await rt.effectivePlan()).data;
+  const finished = { state: 'done', batch_id: batchId, ended_at: new Date().toISOString(), sites: [{ keyword: '清空验证', stored: 1 }] };
+  await repos.RunRepository.upsert(finished);
+  await repos.TaskRepository.set(finished);
+  const cleared = await rt.submit({ type: 'CLEAR_ALL', confirmToken: CLEAR_CONFIRM_TOKEN });
+  const empty = (await rt.effectivePlan()).data === null && !(await repos.AnalysisRepository.get(`plan:${batchId}`)).data;
+  const progressHidden = (await rt.captureStatus()).data.state === 'idle' && (await rt.state()).data.task.sites.length === 0;
+  const restored = cleared.ok && await rt.submit({ type: 'RESTORE', opId: cleared.data.opId });
+  return { pass: legacyHidden && before?.plan?.batch_id === batchId && empty && progressHidden && restored?.ok &&
+    (await rt.captureStatus()).data.batch_id === batchId &&
+    (await rt.effectivePlan()).data?.plan?.batch_id === batchId };
+});
+
 /* ---------- V2.0 供给结构与证伪 ---------- */
 
 const signalBatch = 'fixture-supply-signals';

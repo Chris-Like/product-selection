@@ -343,6 +343,8 @@ export function createFileStore({ paths }) {
         (key.startsWith('analysis:provider-research:') && value?.provider === 'retail_web') ||
         (key.startsWith('analysis:guided-platform:') && (value?.data?.provider === 'retail_web' || value?.previous?.provider === 'retail_web')))
         .map(([key]) => key);
+      const planKeys = Object.keys(db.kv).filter((key) =>
+        key === 'analysis:professional-plan:confirmed' || key.startsWith('analysis:plan:') || key.startsWith('analysis:intent:'));
       return ok([...new Set([
         ...batches.map((b) => K.batch(b)),
         ...idxKeys, ...snapKeys,
@@ -351,6 +353,7 @@ export function createFileStore({ paths }) {
         ...eventIdxKeys, ...eventKeys,
         ...runIds.map((r) => K.run(r)),
         ...webCaptureKeys,
+        ...planKeys,
         ...[...new Set([...batches, ...runIds])].flatMap((id) => [`analysis:facts:${id}`, `analysis:counterexample:${id}`]),
         K.idxRuns,
         K.idxBatches,

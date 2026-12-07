@@ -40,6 +40,7 @@ const updateResultChart = createResultChart($('result-chart'));
 const updateProductChart = createResultChart($('product-chart'));
 const returnSession = new URLSearchParams(location.search).get('assistant');
 let effectivePlanLoaded = false;
+let effectivePlanRequest = 0;
 let researchSession = null;
 const domesticPlatforms = { taobao: '淘宝', '1688': '1688', pinduoduo: '拼多多', douyin: '抖音', xiaohongshu: '小红书' };
 const crossBorderPlatforms = { amazon: '亚马逊', tiktok_shop: 'TikTok Shop', ozon: 'Ozon' };
@@ -169,8 +170,9 @@ function renderAnalysisMode() {
 }
 
 async function loadEffectivePlan() {
+  const requestId = ++effectivePlanRequest;
   const r = await api('/api/effective-plan');
-  if (!r.ok) return;
+  if (!r.ok || requestId !== effectivePlanRequest) return;
   const unchanged = effectivePlanLoaded && activePlan?.plan_id === r.data?.plan?.plan_id;
   activePlan = r.data?.plan ?? null;
   effectivePlanLoaded = true;
@@ -1573,7 +1575,7 @@ function bind() {
   });
   $('btn-restore').addEventListener('click', async () => {
     report(await post('/api/restore', {}), '已恢复');
-    await loadSites(); await loadResults();
+    await Promise.all([loadState(), loadSites(), loadResults(), loadRuns(), loadEffectivePlan(), loadProfessionalPlan()]);
     if ($('deleted-collections').open) await loadDeletedCollections();
   });
   $('deleted-collections').addEventListener('toggle', (event) => {
@@ -1606,7 +1608,12 @@ function bind() {
       comparisonSelection.clear();
       clearDialog.close();
       report(r, '已清空；可恢复区保留，点「恢复」或按 Ctrl/⌘+Z 可救回');
-      await Promise.all([loadResults(), loadRuns()]);
+      currentScope = 'latest';
+      evidenceFilter = null;
+      const url = new URL(location.href);
+      url.searchParams.delete('batch');
+      history.replaceState(null, '', url);
+      await Promise.all([loadState(), loadResults(), loadRuns(), loadEffectivePlan(), loadProfessionalPlan()]);
     } catch (error) {
       if (clearDialog.open) $('clear-error').textContent = error.message;
       else toast('暂时无法刷新结果', { error: true });
@@ -1634,7 +1641,7 @@ function bind() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       report(await post('/api/restore', {}), '已恢复');
-      await loadSites(); await loadResults();
+      await Promise.all([loadState(), loadSites(), loadResults(), loadRuns(), loadEffectivePlan(), loadProfessionalPlan()]);
     }
   });
 }

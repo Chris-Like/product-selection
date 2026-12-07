@@ -57,7 +57,8 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     marker: createMarkerService(common),
     decision: createDecisionService(common),
     recovery: createRecoveryService(common),
-    analysis: createAnalysisService({ analysis: repos.AnalysisRepository, settings: repos.SettingsRepository, snapshots: repos.SnapshotRepository, rules: repos.RuleRepository }),
+    analysis: createAnalysisService({ analysis: repos.AnalysisRepository, settings: repos.SettingsRepository, snapshots: repos.SnapshotRepository, rules: repos.RuleRepository,
+      recoverable: repos.RecoverableRepository }),
   };
   const collector = createCollector({ repos, services, paths });
   const providerResearch = createProviderResearch(repos.AnalysisRepository);
@@ -551,6 +552,9 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     if (!command.type || !Object.hasOwn(handlers, command.type)) {
       return Promise.resolve(err('STORAGE_FAILED', '未知的操作类型', '刷新页面后再试，或检查请求参数'));
     }
+    if (command.type === 'CLEAR_ALL' && activeCapture) {
+      return Promise.resolve(err('CAPTURE_RUNNING', '采集进行中，无法清空数据', '停止采集或等待完成后再清空'));
+    }
     if (!captureCommands.has(command.type)) return bus.execute(command);
     if (activeCapture) {
       if (activeCapture.commandId === command.commandId && activeCapture.type === command.type) return activeCapture.result;
@@ -564,8 +568,16 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     return reservation.result;
   }
 
+  async function captureStatus() {
+    const result = await repos.TaskRepository.get();
+    const task = result.data;
+    if (!task?.batch_id || task.state === 'running') return result;
+    const run = (await repos.RunRepository.find(task.batch_id)).data;
+    return run && !run.deleted_at ? result : ok({ state: 'idle', sites: [], started_at: null, ended_at: null, message: '' });
+  }
+
   async function state() {
-    const task = (await repos.TaskRepository.get()).data;
+    const task = (await captureStatus()).data;
     const cfg = (await repos.SettingsRepository.get()).data;
     const authStates = {};
     for (const s of (await repos.SiteRepository.list()).data) {
@@ -732,6 +744,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     },
     assistantReadiness: async () => ok(await assistantReadiness()),
     stopCapture: handlers.CAPTURE_STOP,
+    captureStatus,
     submit, state, sites: async () => {
       const result = await repos.SiteRepository.list(false);
       if (!result.ok) return result;

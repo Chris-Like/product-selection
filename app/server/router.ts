@@ -195,7 +195,7 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       if (req.method === 'GET' && p === '/api/effective-plan') return reply(res, await runtime.effectivePlan());
       if (req.method === 'GET' && researchMatch) return reply(res, await runtime.researchSession(decodeURIComponent(researchMatch[1])));
       if (req.method === 'GET' && p === '/api/capture/status') {
-        return reply(res, (await runtime.repos.TaskRepository.get()));
+        return reply(res, await runtime.captureStatus());
       }
       if (req.method === 'GET' && p === '/api/results') {
         return reply(res, await runtime.results({

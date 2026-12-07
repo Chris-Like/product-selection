@@ -214,7 +214,14 @@ function draftFromSession(session) {
   };
 }
 
-export function createAnalysisService({ analysis, settings, snapshots, rules }) {
+export function createAnalysisService({ analysis, settings, snapshots, rules, recoverable = null }) {
+  async function readPlan(batchId) {
+    const plan = (await analysis.get(`plan:${batchId}`)).data;
+    if (!plan || !recoverable) return plan;
+    // 兼容旧版清空记录，旧版回收范围未包含计划。
+    const clears = (await recoverable.list()).data || [];
+    return clears.some((op) => op.kind === 'clear' && !op.restored_at && plan.as_of <= op.created_at) ? null : plan;
+  }
   const getMode = async () => (await settings.get()).data.analysis_mode || 'local_only';
   async function setMode(mode) {
     if (!['local_only', 'agent_assisted'].includes(mode)) return err('STORAGE_FAILED', '分析模式无效', '请选择纯本机或 Agent 协作');
@@ -357,7 +364,7 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     const session = (await analysis.get(`session:${sessionId}`)).data;
     if (!session) return err('STORAGE_FAILED', '找不到这次选品访谈', '刷新页面后从任务卡重新开始');
     let draft = session.draft_id ? (await analysis.get(`plan-draft:${sessionId}`)).data : null;
-    const plan = session.batch_id ? (await analysis.get(`plan:${session.batch_id}`)).data : null;
+    const plan = session.batch_id ? await readPlan(session.batch_id) : null;
     if (previewControl && draft && session.task_type === 'opportunity_discovery' && draft.control_query === undefined) {
       const rule = (await rules.get(session.target_site || 'taobao', 'v1')).data;
       draft = { ...draft, control_query: deriveControlQuery(draft.queries?.[0] || '', rule?.control_query_candidates ?? []) };
@@ -376,8 +383,8 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
   async function getProfessionalPlan() {
     const draft = (await analysis.get('professional-plan:draft')).data;
     const confirmed = (await analysis.get('professional-plan:confirmed')).data;
-    const plan = confirmed?.batch_id ? (await analysis.get(`plan:${confirmed.batch_id}`)).data : null;
-    return ok({ draft, confirmed, plan });
+    const plan = confirmed?.batch_id ? await readPlan(confirmed.batch_id) : null;
+    return ok({ draft, confirmed: plan ? confirmed : null, plan });
   }
 
   async function effectivePlan() {
