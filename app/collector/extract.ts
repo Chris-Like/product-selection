@@ -3,6 +3,7 @@
  * 规则为空槽时一律返回 rulePending，不猜测、不填 0、不落库。
  */
 import { selectorsFor, anchorsFor } from '../core/domain/rule/site-rule.ts';
+import { captureThumbnail } from './thumbnails.ts';
 
 /** @returns {{pageKind: string, rulePending: boolean, reason?: string}} */
 export function detectPageKind(url, rule) {
@@ -74,7 +75,14 @@ export async function extractFields(page, rule, pageKind) {
       if (!selector || field === 'card') continue;
       row[field] = await readOne(scope.locator(selector).first(), field, rule);
     }
+    if (cards.length) row.thumbnailSource = await scope.locator('img').first()
+      .evaluate((image: HTMLImageElement) => image.currentSrc || image.src, undefined, { timeout: 150 }).catch(() => null);
     items.push(row);
   }
+  await Promise.all(items.map(async (item) => {
+    const source = item.thumbnailSource;
+    delete item.thumbnailSource;
+    if (source) item.thumbnail = await captureThumbnail(source);
+  }));
   return { items, fields: items[0] || {}, rulePending: false };
 }

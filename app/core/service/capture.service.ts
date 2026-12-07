@@ -80,6 +80,7 @@ export function createCaptureService({ snapshots, rules, admin }) {
         pageKind: fieldResult.pageKind,
         asOf,
         sourceUrl: v.fields.source_url || fieldResult.url,
+        thumbnail: raw.thumbnail,
       });
       const r = await snapshots.append(snapshot);
       if (r.ok) {

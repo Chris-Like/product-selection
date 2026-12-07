@@ -201,10 +201,15 @@
           <div id="facts-content" class="result-facts"></div>
           <div id="coverage" class="footnote"></div>
         </details>
+        <details id="demand-signals" class="result-facts-details" hidden>
+          <summary>需求侧线索</summary>
+          <div id="demand-signals-content" class="result-facts"></div>
+        </details>
         <h3 class="result-table-heading">商品明细</h3>
         <div class="inline-actions">
           <button id="btn-temp-off" class="ghost">临时关闭领先优先</button>
           <button id="btn-counter" class="ghost">反例视图</button>
+          <button id="btn-clear-results" class="ghost danger" type="button" aria-haspopup="dialog">清空全部采集数据</button>
         </div>
         <div id="evidence-controls" class="inline-actions hidden">
           <span id="evidence-status" role="status"></span>
@@ -294,6 +299,13 @@
   <dialog id="product-detail" class="product-drawer" aria-labelledby="product-detail-title">
     <header><h2 id="product-detail-title" tabindex="-1">商品详情</h2><form method="dialog"><button class="ghost">关闭</button></form></header>
     <div id="product-detail-body"></div>
+  </dialog>
+  <dialog id="product-image-preview" class="product-image-preview" aria-labelledby="product-image-preview-title">
+    <header>
+      <h2 id="product-image-preview-title">商品图片</h2>
+      <form method="dialog"><button class="ghost" autofocus>关闭预览</button></form>
+    </header>
+    <div id="product-image-preview-content"></div>
   </dialog>
   <div id="toast" class="toast"><span id="toast-status" role="status"></span><span id="toast-error" role="alert"></span>
     <button id="toast-restore" type="button" class="ghost" hidden>恢复</button>

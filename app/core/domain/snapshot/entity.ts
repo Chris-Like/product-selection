@@ -2,6 +2,7 @@
 import {
   SCHEMA_VERSION, RECORD_STATUS, M1_PRESET, ESTIMATE_FIELDS,
 } from '../../shared/types.ts';
+import { localThumbnail } from '../../shared/thumbnail.ts';
 
 /** 一行一商品一次快照；三要素全部由系统生成，用户零必填。 */
 export function createSnapshot({
@@ -14,6 +15,7 @@ export function createSnapshot({
   pageKind,
   asOf,
   sourceUrl,
+  thumbnail = null,
   sampleKind = 'browsing',
 }) {
   const hasEstimate = ESTIMATE_FIELDS.some((f) => raw[f] != null && raw[f] !== '');
@@ -37,6 +39,7 @@ export function createSnapshot({
     brand: raw.brand ?? null,
     spec: raw.spec ?? null,
     image_url: raw.image_url ?? null,
+    thumbnail: localThumbnail(thumbnail),
     source_url: sourceUrl,
     price: raw.price ?? null,
     price_type: raw.price_type ?? null,

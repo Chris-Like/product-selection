@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ok, err } from '../shared/result.ts';
+import { localThumbnail } from '../shared/thumbnail.ts';
 
 const platforms = {
   fastmoss: ['tiktok_shop'],
@@ -39,6 +40,7 @@ export function providerReportInput(raw) {
       price_type: clean(item?.price_type, 48), units_sold: number(item?.units_sold),
       sales_basis: clean(item?.sales_basis, 120), sales_is_estimate: typeof item?.sales_is_estimate === 'boolean' ? item.sales_is_estimate : null,
       spec: clean(item?.spec, 200), source: clean(item?.source, 120),
+      thumbnail: raw.provider === 'retail_web' ? localThumbnail(item?.thumbnail) : null,
       observed_at: clean(item?.observed_at, 10), note: clean(item?.note, 500),
     })) : null,
   };
@@ -74,6 +76,7 @@ export function createProviderResearch(analysis) {
           sales_is_estimate: typeof raw.sales_is_estimate === 'boolean' ? raw.sales_is_estimate : null,
         }),
         spec: clean(raw.spec, 200) || null,
+        ...(provider === 'retail_web' && { thumbnail: localThumbnail(raw.thumbnail) }),
         ...(provider === 'retail_csv' && {
           source: clean(raw.source, 120) || null, observed_at: clean(raw.observed_at, 10) || null,
           note: clean(raw.note, 500) || null,

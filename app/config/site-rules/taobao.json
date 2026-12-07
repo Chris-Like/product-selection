@@ -43,6 +43,8 @@
     "PG-2": ["^https:\\/\\/s\\.taobao\\.com\\/search"]
   },
   "entry_urls": ["https://s.taobao.com/search?q=%E8%BF%9E%E8%A1%A3%E8%A3%99"],
+  "control_query_candidates": ["理线夹", "理线器", "电脑增高支架", "显示器支架", "笔记本支架", "文件袋", "中性笔", "笔记本", "车载挂钩", "收纳盒", "收纳袋"],
+  "_control_query_note": "P0-2 对照词派生白名单：仅当主 query 以表内品类核心词结尾且存在限定词前缀时才派生候选；候选词为示例值，待用户确认。未命中时诚实降级为 single_query_exploration，不猜词、不编词。调整本数组即可改变派生范围，无需改代码。",
   "login_urls": [],
   "challenge_hints": [],
   "login_required_hints": [],

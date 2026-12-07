@@ -339,6 +339,10 @@ export function createFileStore({ paths }) {
       const fpIds = [...new Set(snapshots.map((s) => s.fingerprint_id).filter(Boolean))];
       const eventIdxKeys = fpIds.map((fp) => K.idxEvent(fp));
       const eventKeys = [...new Set(eventIdxKeys.flatMap((k) => db.kv[k] || []))];
+      const webCaptureKeys = Object.entries(db.kv).filter(([key, value]) =>
+        (key.startsWith('analysis:provider-research:') && value?.provider === 'retail_web') ||
+        (key.startsWith('analysis:guided-platform:') && (value?.data?.provider === 'retail_web' || value?.previous?.provider === 'retail_web')))
+        .map(([key]) => key);
       return ok([...new Set([
         ...batches.map((b) => K.batch(b)),
         ...idxKeys, ...snapKeys,
@@ -346,6 +350,8 @@ export function createFileStore({ paths }) {
         ...fpIds.map((fp) => K.idxFp(fp)),
         ...eventIdxKeys, ...eventKeys,
         ...runIds.map((r) => K.run(r)),
+        ...webCaptureKeys,
+        ...[...new Set([...batches, ...runIds])].flatMap((id) => [`analysis:facts:${id}`, `analysis:counterexample:${id}`]),
         K.idxRuns,
         K.idxBatches,
       ])]);

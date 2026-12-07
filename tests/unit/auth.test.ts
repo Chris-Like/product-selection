@@ -59,6 +59,25 @@ function fakePlaywright() {
   return { pw: { chromium: { launch: async () => browser } }, browser };
 }
 
+test('1688 登录只读取 Cookie，重复打开不会打断当前验证窗口', async () => {
+  const dir = tmpDir();
+  const repos = stubRepos(dir);
+  const auth = createAuthManager({ repos });
+  const { pw, browser } = fakePlaywright();
+  const context = await browser.newContext();
+  let navigations = 0;
+  let reads = 0;
+  context.newPage = async () => ({ goto: async () => { navigations++; } });
+  context.cookies = async () => Array.from({ length: ++reads }, (_, i) => ({ name: `c${i}`, value: 'v' }));
+  context.storageState = async () => { assert.fail('不应对 1688 验证窗口调用 storageState'); };
+  const options = { playwright: pw, url: 'https://www.1688.com/' };
+  assert.equal((await auth.beginLogin('1688', options)).ok, true);
+  assert.equal((await auth.beginLogin('1688', options)).ok, false);
+  assert.equal(navigations, 1);
+  assert.equal((await auth.finishLogin('1688')).ok, true);
+  assert.deepEqual((await readStorageState(path.join(dir, '1688.json'))).origins, []);
+});
+
 test('cookie 全过期才判过期；会话 cookie / 部分未过期不误判', () => {
   const past = Math.floor(Date.now() / 1000) - 10;
   const future = Math.floor(Date.now() / 1000) + 3600;

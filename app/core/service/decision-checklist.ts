@@ -31,7 +31,17 @@ function localPlan(source) {
   };
 }
 
-export function createDecisionChecklist(analysis, snapshots, runs) {
+export function createDecisionChecklist(analysis, snapshots, runs, counterexample?) {
+  async function falsification(batchId) {
+    if (!counterexample || (await runs.find(batchId)).data?.deleted_at) return null;
+    const result = await counterexample(batchId);
+    if (!result.ok) return null;
+    const { falsifier, assessment, observations } = result.data;
+    const status = !falsifier ? 'no_falsifier' : assessment?.status === 'supported' ? 'supported' : 'insufficient';
+    const evidence = status === 'supported' ? observations.filter(({ id }) => assessment.observation_ids.includes(id)) : [];
+    return { batchId, status, falsifier, evidence, stop_draft: status === 'supported'
+      ? { text: falsifier.text, source: 'local_template', is_estimate: true } : null };
+  }
   async function observation(ref) {
     const run = (await runs.find(ref.batchId)).data;
     if (run?.deleted_at) return null;
@@ -44,7 +54,9 @@ export function createDecisionChecklist(analysis, snapshots, runs) {
   }
 
   async function withEvidence(record) {
-    return { ...record, candidates: await Promise.all((record.candidates || []).map(async (item) => {
+    const batches = [...new Set([record.batch_id, ...(record.candidates || []).map(({ batchId }) => batchId)].filter(Boolean))];
+    return { ...record, falsifications: (await Promise.all(batches.map(falsification))).filter(Boolean),
+      candidates: await Promise.all((record.candidates || []).map(async (item) => {
       const source = await observation(item);
       return { ...item, observation: source, sourcing: source ? (await analysis.get(sourcingKey(item))).data : null,
         auditPlan: source ? (await analysis.get(auditKey(item))).data : null };
@@ -171,8 +183,16 @@ export function createDecisionChecklist(analysis, snapshots, runs) {
       if (!known && !(await observation(ref))) return unknown('有候选商品已无法查看，请返回商品明细重新选择');
       candidates.push({ ...ref, fields: Object.fromEntries(candidateFields.map((key) => [key, clean(item.fields?.[key], 500)])) });
     }
+    const batchId = clean(input.batchId ?? existing?.batch_id, 180);
+    if (batchId && batchId !== existing?.batch_id && !(await falsification(batchId))) return unknown('找不到可关联的采集计划');
+    const evidenceBatches = new Set([batchId, ...candidates.map((candidate) => candidate.batchId)].filter(Boolean));
+    const dismissed = input.dismissedStopDrafts ?? existing?.dismissed_stop_drafts;
+    if (dismissed != null && !Array.isArray(dismissed)) return unknown('停止条件草稿状态无效');
+    const dismissedStopDrafts = [...new Set((dismissed || []).filter((id) => evidenceBatches.has(id)))];
     const record = {
       id, version: (existing?.version || 0) + 1, title, platform: input.platform, market,
+      ...(batchId && { batch_id: batchId }),
+      ...(dismissedStopDrafts.length && { dismissed_stop_drafts: dismissedStopDrafts }),
       fields: Object.fromEntries(recordFields.map((field) => [field, clean(input.fields?.[field], 500)])),
       source_note: clean(input.sourceNote, 1000), candidates,
       report: report ? { id: report.id, platform: report.platform, market: report.market, tool: report.tool, window: report.window,
@@ -185,5 +205,5 @@ export function createDecisionChecklist(analysis, snapshots, runs) {
     await analysis.set(key, record);
     return ok(await withEvidence(record));
   }
-  return { list, save, source1688, auditRetail, suggestAudit };
+  return { list, save, source1688, auditRetail, suggestAudit, falsification };
 }

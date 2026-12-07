@@ -3,6 +3,7 @@ import { ok, err } from '../shared/result.ts';
 import { budgetGroup, comparableDisplayPrice } from '../domain/snapshot/display-price.ts';
 import { selectionContext, conflictsWithSelection } from './selection-profile.ts';
 import { normalizeRecommendations, type RecommendationStatus } from '../shared/assistant-contracts.ts';
+import { deriveControlQuery, supplyFacts } from '../shared/supply-facts.ts';
 
 const hash = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const INTERVIEW_LIMIT = 3;
@@ -238,6 +239,8 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
       keywords, pages: 1, focus_scene: c.focus_scene || null,
       falsifier: c.falsifier || null,
       coverage_mode: c.coverage_mode === 'compared_queries' ? 'compared_queries' : 'single_query_exploration',
+      task_type: c.task_type,
+      control_query: c.control_query,
       max_price: budgetLimit(c.max_price),
       ...(c.selection_context && { selection_context: c.selection_context }),
       ...(Array.isArray(c.unknown) && c.unknown.length && { unknown: c.unknown }),
@@ -251,7 +254,24 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     if (!entry) return err('RULE_MISSING', '采集入口尚未实测回填', '完成 B0 实测后再检索');
     const q = new URL(entry).searchParams.get('q') || '';
     const keywords = intent?.keywords?.length ? intent.keywords : [q];
-    const plan = { plan_id: `plan:${randomUUID()}`, batch_id: c.batchId, intent_id: intent?.intent_id || null, intent_version: intent?.version || null, plan_version: 1, source: 'deterministic_compiler', as_of: new Date().toISOString(), units: keywords.map((keyword, i) => ({ query_id: `q:${i + 1}`, site_id: c.siteId || 'taobao', keyword, page: 1, entry_url: entryForKeyword(entry, keyword) })), coverage_declaration: { queries: keywords, planned_units: keywords.length, executed_units: [], failed_units: [], has_control_query: intent?.coverage_mode === 'compared_queries' } };
+    const discovery = intent?.task_type === 'opportunity_discovery';
+    const derived = discovery ? deriveControlQuery(keywords[0], rule?.control_query_candidates ?? []) : null;
+    const proposal = discovery ? (intent.control_query === undefined ? derived : intent.control_query) : null;
+    const control = keywords.length < GUIDED_QUERY_LIMIT && proposal && !keywords.includes(proposal) ? proposal : null;
+    const controlIndex = control ? keywords.length : intent?.coverage_mode === 'compared_queries' && keywords.length > 1 ? keywords.length - 1 : -1;
+    const queries = control ? [...keywords, control] : keywords;
+    const plan = {
+      plan_id: `plan:${randomUUID()}`, batch_id: c.batchId, intent_id: intent?.intent_id || null, intent_version: intent?.version || null,
+      plan_version: 1, source: 'deterministic_compiler', as_of: new Date().toISOString(),
+      units: queries.map((keyword, i) => ({
+        query_id: `q:${i + 1}`, site_id: c.siteId || 'taobao', keyword, page: 1, entry_url: entryForKeyword(entry, keyword),
+        ...(i === controlIndex && { role: 'control' }),
+        ...(i === controlIndex && control && control === derived && { derived_from: 'q:1', is_estimate: true }),
+      })),
+      coverage_mode: controlIndex >= 0 ? 'compared_queries' : 'single_query_exploration',
+      coverage_declaration: { queries, planned_units: queries.length, executed_units: [], failed_units: [], has_control_query: false,
+        ...(discovery && controlIndex < 0 && { control_note: '未安排对照词，本轮无法比较供给密度。' }) },
+    };
     plan.max_price = intent?.max_price ?? null;
     if (intent?.unknown) plan.coverage_declaration.pending_checks = intent.unknown;
     if (intent?.falsifier) plan.falsifier = { id: hash([plan.plan_id, intent.falsifier]), text: intent.falsifier };
@@ -259,26 +279,44 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     await analysis.set(`plan:${c.batchId}`, plan); return ok(plan);
   }
   async function facts(batchId, { plan, queryResults = [] } = {}) {
+    if (!plan) {
+      const previous = (await analysis.get(`facts:${batchId}`)).data;
+      plan = (await analysis.get(`plan:${batchId}`)).data;
+      if (!queryResults.length) queryResults = previous?.queries || [];
+    }
     const rows = ((await snapshots.findByBatch(batchId)).data || []).filter((x) => x.record_status === 'stored');
     const ceiling = budgetLimit(plan?.max_price);
     const units = plan?.units || [];
     const knownQueries = new Set(units.map((unit) => unit.query_id));
+    const resultByQuery = new Map(queryResults.map((result) => [result.query_id, result]));
+    const completed = units.filter(({ query_id }) => resultByQuery.get(query_id)?.status === 'done');
+    const failed = units.filter(({ query_id }) => {
+      const status = resultByQuery.get(query_id)?.status;
+      return status && !['done', 'unknown', 'pending', 'running'].includes(status);
+    });
     const value = {
       batch_id: batchId, source: 'deterministic_facts', as_of: new Date().toISOString(),
       ...priceFacts(rows, ceiling),
       conservative_unit_count: new Set(rows.map((row) => row.item_id || row.source_url).filter(Boolean)).size || null,
-      missing_fields: ['review_count', 'price_type'].filter((field) => rows.some((row) => row.field_status?.[field] === '未获取')),
+      ...supplyFacts(rows, comparableDisplayPrice),
+      coverage_declaration: {
+        ...plan?.coverage_declaration,
+        executed_units: completed.map(({ query_id }) => query_id),
+        failed_units: failed.map(({ query_id }) => query_id),
+        has_control_query: completed.some(({ role }) => role === 'control'),
+        ...(failed.some(({ role }) => role === 'control') && { control_note: '对照词未成功采集，本轮无法比较供给密度。' }),
+      },
       queries: units.map((unit) => {
-        const result = queryResults.find((entry) => entry.query_id === unit.query_id);
+        const result = resultByQuery.get(unit.query_id);
         return {
-          query_id: unit.query_id, keyword: unit.keyword, status: result?.status ?? 'unknown',
+          query_id: unit.query_id, keyword: unit.keyword, status: result?.status ?? 'unknown', ...(unit.role && { role: unit.role }),
           ...priceFacts(rows.filter((row) => row.query_id === unit.query_id), ceiling),
         };
       }),
       unattributed_observations: rows.filter((row) => !knownQueries.has(row.query_id)).length,
       selection_exclusions: rows.filter((row) => conflictsWithSelection(row.title || '', plan?.selection_context))
         .map((row) => ({ id: row.snapshot_id || row.id || row.item_id, reason: '标题命中带电商品排除条件' })),
-      declaration: '本轮便利样本。价格为页面展示值，预算统计以观察条数为单位。',
+      declaration: '本轮便利样本。价格为页面展示值，预算统计以观察条数为单位。店铺、词频、销量档均按原始观察条数统计。销量档为页面展示值，非真实成交。单期样本不描述趋势。',
     };
     await analysis.set(`facts:${batchId}`, value); return ok(value);
   }
@@ -314,12 +352,16 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     return ok({ session, question: session.current_turn, request: request?.data || null });
   }
 
-  async function getResearch(sessionId) {
+  async function getResearch(sessionId, { previewControl = true } = {}) {
     if (!sessionId) return err('STORAGE_FAILED', '缺少访谈标识', '重新从任务卡开始');
     const session = (await analysis.get(`session:${sessionId}`)).data;
     if (!session) return err('STORAGE_FAILED', '找不到这次选品访谈', '刷新页面后从任务卡重新开始');
-    const draft = session.draft_id ? (await analysis.get(`plan-draft:${sessionId}`)).data : null;
+    let draft = session.draft_id ? (await analysis.get(`plan-draft:${sessionId}`)).data : null;
     const plan = session.batch_id ? (await analysis.get(`plan:${session.batch_id}`)).data : null;
+    if (previewControl && draft && session.task_type === 'opportunity_discovery' && draft.control_query === undefined) {
+      const rule = (await rules.get(session.target_site || 'taobao', 'v1')).data;
+      draft = { ...draft, control_query: deriveControlQuery(draft.queries?.[0] || '', rule?.control_query_candidates ?? []) };
+    }
     return ok({ session, question: session.current_turn, draft, plan });
   }
 
@@ -408,7 +450,7 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
   }
 
   async function confirmPlan(c = {}) {
-    const found = await getResearch(c.sessionId);
+    const found = await getResearch(c.sessionId, { previewControl: false });
     if (!found.ok) return found;
     const session = found.data.session;
     if (session.state !== 'plan_draft' || !found.data.draft) return err('STALE_WRITE', '当前没有可确认的计划草案', '完成本次访谈后再确认计划');
@@ -428,7 +470,7 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     }
     const batchId = `batch:${randomUUID()}`;
     const intent = await setIntent({ batchId, keywords: draft.queries, guided: Boolean(draft.requirements), source: draft.source, focus_scene: session.answers.category_or_scene || session.answers.direction_text || null, falsifier: draft.falsifier, max_price: draft.max_price, task_type: session.task_type, mode: session.mode,
-      selection_context: session.selection_context, unknown: draft.unknown });
+      selection_context: session.selection_context, unknown: draft.unknown, control_query: draft.control_query });
     if (!intent.ok) return intent;
     const plan = await compile({ batchId, siteId: c.siteId || 'taobao' });
     if (!plan.ok) return plan;
@@ -519,7 +561,7 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     if (!['preview', 'edit', 'requirements', 'refresh_local'].includes(c.action)) {
       return err('STORAGE_FAILED', '未知的引导操作', '请刷新需求卡');
     }
-    const found = await getResearch(c.sessionId);
+    const found = await getResearch(c.sessionId, { previewControl: false });
     if (!found.ok) return found;
     const { session, draft } = found.data;
     const states = c.action === 'requirements' ? ['requirements_ready', 'plan_draft']
@@ -535,6 +577,7 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
         return err('STORAGE_FAILED', `请输入 1 至 ${GUIDED_QUERY_LIMIT} 个搜索词，每个最多 80 字`, '检查已勾选商品的搜索词');
       }
       await analysis.set(`plan-draft:${session.session_id}`, { ...draft, queries, keyword: queries[0], requirements_changed: false,
+        control_query: typeof c.controlQuery === 'string' ? c.controlQuery.trim().slice(0, 80) || null : draft.control_query,
         ...(draft.local_fallback ? { local_queries_edited: true } : {}) });
     }
     const repair = c.action === 'preview' && needsLocalDraftRepair(draft, session.selection_context);
@@ -561,6 +604,7 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
       const nextQueries = rebuilt ? localGuidance.queries : draft.queries;
       await analysis.set(`plan-draft:${session.session_id}`, {
         ...draft, requirements, max_price: maxPrice,
+        control_query: changed ? undefined : draft.control_query,
         queries: nextQueries, keyword: nextQueries[0] || '',
         local_queries_edited: changed ? false : draft.local_queries_edited,
         requirements_summary: changed ? localGuidance?.summary ?? null : draft.requirements_summary,
@@ -603,7 +647,7 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
   }
 
   async function updateInterviewScope(c) {
-    const found = await getResearch(c.sessionId);
+    const found = await getResearch(c.sessionId, { previewControl: false });
     if (!found.ok) return found;
     const { session, draft } = found.data;
     if (session.state !== 'plan_draft' || !draft || Number(c.expectedVersion) !== session.version) {
@@ -613,7 +657,9 @@ export function createAnalysisService({ analysis, settings, snapshots, rules }) 
     if (queries.length > GUIDED_QUERY_LIMIT) return err('STORAGE_FAILED', '搜索词过多', '减少搜索词再保存');
     const target = typeof c.targetSite === 'string' ? c.targetSite.trim().slice(0, 80) : '';
     const next = { ...session, target_site: target || null, version: session.version + 1, updated_at: new Date().toISOString() };
-    const updated = { ...draft, queries, keyword: queries[0] || '', unknown: [
+    const updated = { ...draft, queries, keyword: queries[0] || '',
+      control_query: typeof c.controlQuery === 'string' ? c.controlQuery.trim().slice(0, 80) || null : draft.control_query,
+      unknown: [
       ...draft.unknown.filter((item) => !['目标站点待核对', '检索词待核对'].includes(item)),
       ...(!target && next.target_site_required ? ['目标站点待核对'] : []), ...(!queries.length ? ['检索词待核对'] : []),
     ] };

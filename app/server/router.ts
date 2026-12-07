@@ -38,6 +38,10 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       // 宿主 AI 的本机桥接独立于网页会话令牌；模型回写不能经普通 Web API 提交。
       if (p.startsWith('/api/agent-bridge/')) {
         if (!agentToken || req.headers['x-auto-pick-agent-token'] !== agentToken) return reply(res, { ok: false, code: 'PERMISSION_DENIED', message: '宿主 AI 桥接校验失败', hint: '从 Skill 的 guide.ts 领取任务' }, 403);
+        if (p === '/api/agent-bridge/demand-scan') {
+          if (req.method === 'POST') return reply(res, await runtime.submit({ type: 'DEMAND_SIGNAL_SAVE', report: body }));
+          if (req.method === 'GET') return reply(res, await runtime.demandSignals());
+        }
         if (req.method === 'POST' && p === '/api/agent-bridge/provider-research') {
           if (!['fastmoss', 'linkfox'].includes(body?.provider)) return reply(res, { ok: false, message: '国内数据请使用零售查询或表格导入接口' }, 400);
           return reply(res, await runtime.submit({ type: 'PROVIDER_RESEARCH_SAVE', report: providerReportInput(body) }));
@@ -48,6 +52,9 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
         if (req.method === 'POST' && p === '/api/agent-bridge/retail-search') return reply(res, await runtime.retailSearch(body));
         if (req.method === 'GET' && p === '/api/agent-bridge/next') return reply(res, await runtime.agentNext());
         if (req.method === 'GET' && p === '/api/agent-bridge/readiness') return reply(res, await runtime.assistantReadiness());
+        if (req.method === 'GET' && p === '/api/agent-bridge/facts') {
+          return reply(res, await runtime.visibleFacts(u.searchParams.get('batchId') || ''));
+        }
         if (p === '/api/agent-bridge/counterexample') {
           if (req.method === 'GET') return reply(res, await runtime.counterexample(u.searchParams.get('batchId')));
           if (req.method === 'POST') return reply(res, await runtime.submit({ ...body, type: 'COUNTEREXAMPLE_SAVE' }));
@@ -87,6 +94,7 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
         }
       }
       if (req.method === 'GET' && p === '/api/state') return reply(res, await runtime.state());
+      if (req.method === 'GET' && p === '/api/demand-signals') return reply(res, await runtime.demandSignals());
       if (req.method === 'GET' && p === '/api/assistant-host') return reply(res, await runtime.assistantHost());
       if (req.method === 'GET' && p === '/api/assistant-history') return reply(res, await runtime.assistantHistory());
       if (p === '/api/todos') {
@@ -105,6 +113,9 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       }
       if (p === '/api/decision-checklists/audit-plan' && req.method === 'POST') {
         return reply(res, await runtime.suggestCandidateAudit(body));
+      }
+      if (req.method === 'GET' && p === '/api/decision-checklists/falsification') {
+        return reply(res, await runtime.checklistFalsification(u.searchParams.get('batchId') || ''));
       }
       if (p === '/api/counterexample') {
         if (req.method === 'GET') return reply(res, await runtime.counterexample(u.searchParams.get('batchId')));
@@ -167,7 +178,7 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
         }
         if (req.method === 'POST' && ['preview', 'edit', 'requirements', 'refresh_local'].includes(body.action)) {
           return reply(res, await runtime.submit({ sessionId, expectedVersion: body.expectedVersion,
-            queries: body.queries, requirements: body.requirements, max_price: body.max_price,
+            queries: body.queries, controlQuery: body.controlQuery, requirements: body.requirements, max_price: body.max_price,
             action: body.action, type: 'GUIDED_PLAN_UPDATE' }));
         }
       }

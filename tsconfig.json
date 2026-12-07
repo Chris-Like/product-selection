@@ -8,5 +8,5 @@
     "allowImportingTsExtensions": true,
     "skipLibCheck": true
   },
-  "files": ["app/core/shared/assistant-contracts.ts"]
+  "files": ["app/core/shared/assistant-contracts.ts", "app/core/shared/supply-facts.ts"]
 }

@@ -1379,3 +1379,14 @@ dialog#clear-confirm[open], .product-drawer[open] { animation: overlay-in var(--
 /* 隐藏态最高优先级兜底（Phase 1 §8.4 / Phase 2 §8）：
    后续任何 display:flex/grid 规则都不得让 [hidden] 元素重现 */
 [hidden] { display: none !important; }
+.product-thumbnail { object-fit: contain; border-radius: 6px; vertical-align: middle; margin-inline-end: 8px; }
+.product-thumbnail-detail { display: block; margin-block-end: 12px; }
+.product-image-button { cursor: zoom-in; vertical-align: middle; margin-inline-end: 8px; }
+.product-image-button:has(img) { padding: 0; }
+.product-image-button img { display: block; margin: 0; }
+.product-image-preview { width: min(92vw, 900px); max-height: 92vh; overflow: auto; }
+.product-image-preview::backdrop { background: rgba(29,31,28,.65); }
+.product-image-preview header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-block-end: 12px; }
+.product-image-preview h2 { margin: 0; overflow-wrap: anywhere; }
+.product-image-preview form { flex-shrink: 0; }
+.product-image-preview img { display: block; width: 100%; height: min(68vh, 680px); object-fit: contain; }

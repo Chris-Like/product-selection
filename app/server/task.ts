@@ -22,6 +22,7 @@ import { previewRetailWorkbook } from '../core/service/retail-xlsx.ts';
 import { createDirectResearch } from './direct-research.ts';
 import { createSelectionProfiles, selectionContext, conflictsWithSelection } from '../core/service/selection-profile.ts';
 import { createDecisionChecklist } from '../core/service/decision-checklist.ts';
+import { createDemandSignalService } from '../core/service/demand-signal.service.ts';
 import { queryFastMossViaCodex } from './fastmoss-codex.ts';
 import { createCollector } from '../collector/run.ts';
 import { loadPlaywright, browserUsable } from '../collector/driver.ts';
@@ -31,7 +32,7 @@ import { captureDomesticWeb, isDomesticWebSite, webProductLink, type DomesticWeb
 
 const fixedLoginSites = {
   taobao: { name: '淘宝', host: 'taobao.com', url: 'https://www.taobao.com/' },
-  '1688': { name: '1688', host: '1688.com', url: 'https://www.1688.com/' },
+  '1688': { name: '1688', host: '1688.com', url: 'https://login.1688.com/member/signin.htm' },
   xiaohongshu: { name: '小红书', host: 'xiaohongshu.com', url: 'https://www.xiaohongshu.com/explore' },
   douyin: { name: '抖音', host: 'douyin.com', url: 'https://www.douyin.com/' },
   pinduoduo: { name: '拼多多', host: 'yangkeduo.com', url: 'https://mobile.yangkeduo.com/' },
@@ -60,8 +61,9 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   };
   const collector = createCollector({ repos, services, paths });
   const providerResearch = createProviderResearch(repos.AnalysisRepository);
+  const demandSignals = createDemandSignalService(repos.AnalysisRepository);
   const profiles = createSelectionProfiles(repos.SettingsRepository);
-  const checklists = createDecisionChecklist(repos.AnalysisRepository, repos.SnapshotRepository, repos.RunRepository);
+  const checklists = createDecisionChecklist(repos.AnalysisRepository, repos.SnapshotRepository, repos.RunRepository, services.analysis.counterexample);
   const host = createAssistantHost(repos.SettingsRepository, paths.root);
   const alliance = createTaobaoAlliance();
   const assistantJobs = new Map();
@@ -317,6 +319,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     AGENT_RESEARCH_ANSWER: (command) => services.analysis.acceptAgentAnswer(command),
     ASSISTANT_HOST_UPDATE: (command) => host.update(command.host),
     PROVIDER_RESEARCH_SAVE: (command) => providerResearch.save(command.report, { direct: command.direct === true }),
+    DEMAND_SIGNAL_SAVE: (command) => demandSignals.save(command.report),
     PROVIDER_RESEARCH_DISPLAY: (command) => providerResearch.addDisplayDetails(command.reportId, command.items),
     SITE_ADD: (c) => {
       const s = c.site || {};
@@ -592,6 +595,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       return ok(job);
     },
     decisionChecklists: checklists.list,
+    checklistFalsification: async (batchId) => ok(await checklists.falsification(batchId)),
     todos: async () => ok((await repos.AnalysisRepository.get('workbench:todos')).data || []),
     guidedPlatformQuery,
     retailWebSearch,
@@ -685,6 +689,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     assistantJob: (id) => ok(assistantJobs.get(id) || null),
     workBuddyHandoff: host.workBuddy,
     providerReports: providerResearch.list,
+    demandSignals: demandSignals.list,
     assistantHistory: async () => {
       const [storedSessions, storedRuns] = await Promise.all([
         repos.AnalysisRepository.list('session:'), repos.RunRepository.list(),
@@ -756,7 +761,12 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     runs: () => repos.RunRepository.list(),
     visibleFacts: async (batchId) => {
       const run = (await repos.RunRepository.find(batchId)).data;
-      return run?.deleted_at ? ok(null) : repos.AnalysisRepository.get(`facts:${batchId}`);
+      if (run?.deleted_at) return ok(null);
+      const saved = await repos.AnalysisRepository.get(`facts:${batchId}`);
+      if (run?.ended_at && !saved.data?.field_availability) {
+        return services.analysis.facts(batchId, { queryResults: run.sites || [] });
+      }
+      return saved;
     },
     recoverables: () => repos.RecoverableRepository.list(),
     deletedCollections: () => repos.AdminRepository.listDeletedCollections(),

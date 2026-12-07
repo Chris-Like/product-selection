@@ -1,4 +1,4 @@
-import { el, clearNode } from './lib/render.js';
+import { el, clearNode, renderSupplyFacts } from './lib/render.js';
 import { selectionOverrides } from './lib/selection-profile.js';
 import { confirmRemoval } from './lib/confirm-removal.js';
 import { platformPicker, platformCards, platforms } from './lib/assistant-platforms.js';
@@ -153,8 +153,9 @@ function showStage(current, title) {
 
 function captureProgress(run, queryCount) {
   const completed = (run?.sites || []).filter((item) => !['pending', 'running'].includes(item.status)).length;
+  const total = run?.plan_units?.length || queryCount;
   return run?.state === 'running'
-    ? `正在采集，已处理 ${completed} / ${queryCount} 个搜索词，已记录 ${run.stored || 0} 条。`
+    ? `正在采集，已处理 ${completed} / ${total} 个搜索词，已记录 ${run.stored || 0} 条。`
     : '正在准备采集…';
 }
 
@@ -256,6 +257,8 @@ function renderResult({ session, draft, run, facts, capture_error }) {
     panel.append(el('p', { class: 'hint',
       text: `有 ${facts.selection_exclusions.length} 条观察的标题命中带电商品排除条件，原始记录已保留。` }));
   }
+  const supply = facts && renderSupplyFacts(facts);
+  if (supply) panel.append(supply);
   for (const item of run.sites || []) {
     if (item.status !== 'done' && item.reason) {
       panel.append(el('p', { class: 'hint', text: `${item.keyword || item.name}：${item.reason}` }));
@@ -331,14 +334,19 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
     site.value = session.target_site || '';
     const queries = el('textarea', { 'aria-label': '草案搜索词', rows: 3 });
     queries.value = draft.queries.join('\n');
+    const control = el('input', { type: 'text', maxlength: 80, value: draft.control_query || '' });
+    const hasControl = session.task_type === 'opportunity_discovery';
     panel.append(el('ul', {}, draft.unknown.map((item) => el('li', { text: item }))),
       el('label', {}, ['目标站点', site]), el('label', {}, ['搜索词（每行一个）', queries]),
+      hasControl && el('label', {}, ['淘宝对照词（可修改，留空跳过）', control]),
       action('保存草案', async () => render(await request(endpoint, { action: 'scope', expectedVersion: session.version,
-        targetSite: site.value, queries: queries.value.split(/\r?\n/) }))),
+        targetSite: site.value, queries: queries.value.split(/\r?\n/),
+        ...(hasControl && control.value !== (draft.control_query || '') && { controlQuery: control.value }) }))),
       session.mode === 'agent_assisted' && draft.queries.length &&
         (session.target_site === 'taobao' || (!session.target_site && !session.target_site_required))
         ? action('确认已保存的计划', async () => {
-          if (site.value !== (session.target_site || '') || queries.value !== draft.queries.join('\n')) throw new Error('请先保存改动。');
+          if (site.value !== (session.target_site || '') || queries.value !== draft.queries.join('\n')
+            || (hasControl && control.value !== (draft.control_query || ''))) throw new Error('请先保存改动。');
           await request(endpoint, { action: 'confirm', expectedVersion: session.version });
           render(await request(endpoint));
         }) : null,
@@ -401,6 +409,8 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
   if (draft.requirements_changed) panel.append(el('p', { class: 'hint', text: '需求已更新。请为新需求补充商品名或重新填写搜索词。' }));
   const input = el('textarea', { id: 'guided-queries', rows: 3, maxlength: 2025 });
   input.value = draft.requirements_changed ? '' : editedQueries ?? draft.queries.join('\n');
+  const hasControl = includeTaobao && session.task_type === 'opportunity_discovery';
+  const control = el('input', { type: 'text', maxlength: 80, value: draft.control_query || '' });
   if (draft.local_fallback) {
     panel.append(el('p', { class: 'guide-outcome', dataset: { state: 'partial' },
       text: '以下是本机草案。自定义指令和语义偏好尚未由 AI 应用，请先核对并调整搜索词。' }));
@@ -442,6 +452,8 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
     ...(choices.length ? choices.map(({ editor }) => editor) : [el('label', { for: 'guided-queries', text: '搜索词（每行一个，可修改）' }), input]),
   ]);
   panel.append(queriesPanel);
+  if (hasControl) panel.append(el('label', { class: 'hint' }, ['淘宝对照词（可修改，留空跳过）', control]),
+    el('p', { class: 'hint', text: draft.control_query ? '对照词会额外采一页，便于比较两组搜索样本。' : '可以手填一个更宽泛的品类词。本轮也可以直接按主词探索。' }));
   if (editedQueries !== undefined || !choices.length) queriesPanel.open = true;
   const notice = el('div', { class: 'inline-actions' });
   let version = session.version;
@@ -514,11 +526,14 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
         return;
       }
       const submitted = terms.join('\n');
-      if (submitted !== savedText) {
-        const updated = await request(endpoint, { action: 'edit', expectedVersion: version, queries: terms });
+      const controlChanged = hasControl && control.value !== (captureDraft.control_query || '');
+      if (submitted !== savedText || controlChanged) {
+        const updated = await request(endpoint, { action: 'edit', expectedVersion: version, queries: terms,
+          ...(controlChanged && { controlQuery: control.value }) });
         version = updated.session.version;
         captureDraft = updated.draft;
         savedText = submitted;
+        if (hasControl) control.value = captureDraft.control_query || '';
       }
       const result = await capture(version, captureDraft.queries.length, notice);
       if (!result) return;

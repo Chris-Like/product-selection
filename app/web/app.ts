@@ -2,7 +2,7 @@
  * 页面逻辑：零构建、零依赖；动态文本一律走 lib/render.js 的 el / renderCell。
  * 工作台按任务、结果、数据源和配置切换视图。轮次和助手需求卡可直接打开。
  */
-import { el, renderCell, clearNode } from './lib/render.js';
+import { el, renderCell, clearNode, renderSupplyFacts } from './lib/render.js';
 import { createResultChart } from './lib/result-chart.js';
 import { renderSelectionProfile } from './lib/selection-profile.js';
 import { renderChecklists, counterexampleEditor } from './lib/checklists.js';
@@ -313,8 +313,20 @@ async function loadFacts(batchId) {
     return;
   }
   const price = facts.price ? `价格展示值：${facts.price.min} ~ ${facts.price.max}（${facts.price.count} 条）` : '价格展示值：未获取';
-  const missing = facts.missing_fields?.length ? `缺失字段：${facts.missing_fields.join('、')}` : '关键缺失字段：无';
-  box.append(el('p', { class: 'hint', text: `共 ${facts.raw_observation_count} 条观察 · ${price} · ${missing}` }));
+  box.append(el('p', { class: 'hint', text: `共 ${facts.raw_observation_count} 条观察 · ${price}` }));
+  const supply = renderSupplyFacts(facts);
+  if (supply) box.append(supply);
+  const control = facts.queries?.find(({ role }) => role === 'control');
+  if (control || facts.coverage_declaration?.control_note) {
+    const primaryDone = facts.queries?.some(({ role, status }) => role !== 'control' && status === 'done');
+    box.append(el('p', { class: 'hint', text: facts.coverage_declaration?.control_note || (control.status !== 'done'
+      ? '对照词未成功采集，本轮无法比较供给密度。' : primaryDone
+        ? '对照词已完成采集，可查看各组搜索样本。' : '对照词已完成，但主词未成功采集，本轮无法比较供给密度。') }));
+  }
+  if (facts.queries?.length) box.append(el('a', {
+    href: `/?${new URLSearchParams({ checklistBatch: batchId, direction: facts.queries[0].keyword || '本轮采集', platform: 'taobao' })}#checklists`,
+    text: '用本轮证据创建核对清单',
+  }));
   async function selectEvidence(query = null, budgetGroup = null, budgetLabel = '') {
     evidenceFilter = query || budgetGroup ? { batchId, queryId: query?.query_id, keyword: query?.keyword, budgetGroup, budgetLabel } : null;
     if (counterView) {
@@ -354,7 +366,7 @@ async function loadFacts(batchId) {
   }
   for (const query of queries) {
     box.append(el('div', { class: 'row' }, [
-      el('strong', { class: 'grow', text: `${query.keyword} · ${query.raw_observation_count} 条观察` }),
+      el('strong', { class: 'grow', text: `${query.role === 'control' ? '对照词 · ' : ''}${query.keyword} · ${query.raw_observation_count} 条观察` }),
       detailButton('查看明细', query),
       query.budget ? budgetButtons(query.budget, query) : el('span', { class: 'footnote', text: query.price
         ? `展示价 ${query.price.min}–${query.price.max} 元` : '暂无可比价格' }),
@@ -403,6 +415,47 @@ function resultUrl(batch) {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
+async function loadDemandSignals() {
+  const selected = new URLSearchParams(location.search).get('demandSignal');
+  const panel = $('demand-signals');
+  const content = $('demand-signals-content');
+  const response = await api('/api/demand-signals').catch(() => null);
+  const records = response?.data || [];
+  panel.hidden = !records.length && !selected;
+  if (panel.hidden) return;
+  const descriptions = {
+    weak_signal: '需求侧有弱线索（均为二手转述）',
+    insufficient: '线索不足，样本太少',
+    none: '未发现公开抱怨线索',
+  };
+  content.replaceChildren(el('p', { class: 'hint', text: '公开网页二手转述，非一手证据。' }),
+    ...records.map((record) => {
+      const group = (grade, label) => {
+        const clues = record.clues.filter((clue) => clue.evidence_grade === grade);
+        return clues.length ? el('details', {}, [el('summary', { text: label }),
+          el('ul', {}, clues.map((clue) => el('li', {}, [
+            el('p', { text: clue.text }),
+            el('p', { class: 'hint', text: clue.relay_note }),
+            el('a', { text: '查看公开来源', href: clue.source_url, target: '_blank', rel: 'noopener noreferrer' }),
+          ])))]) : null;
+      };
+      return el('article', { class: 'checklist-task-card', id: `demand-signal-${record.id}`, tabindex: '-1' }, [
+        el('h4', { text: record.query }),
+        el('p', { text: `观察 · ${descriptions[record.verdict]}` }),
+        el('p', { class: 'hint', text: `检索日期 ${record.as_of.slice(0, 10)} · 已排除 ${record.excluded_count} 条导购` }),
+        group('secondhand_relay', '二手转述与公开来源'), group('firsthand_unverified', '未核验一手（不计入线索判定）'),
+        el('p', { class: 'hint', text: '缺口 · 仍需核对原始反馈和实际使用场景。' }),
+      ]);
+    }));
+  if (selected) {
+    panel.open = true;
+    const record = selected === 'latest' ? content.querySelector('article') : $(`demand-signal-${selected}`);
+    if (record) record.focus();
+    else content.append(el('p', { role: 'status', text: !response?.ok ? '暂时无法读取线索。'
+      : selected === 'latest' ? '暂无需求侧线索记录。' : '找不到这份需求侧线索记录。' }));
+  }
+}
+
 function showWorkspace(view, updateUrl = true, checklistSeed) {
   const isConfig = view === 'config';
   if (isConfig) void checkLinkFoxConnection();
@@ -415,10 +468,11 @@ function showWorkspace(view, updateUrl = true, checklistSeed) {
     if (url.href !== location.href) history.pushState(null, '', url);
   }
   $('workspace-title').textContent = workspaceTitles[view];
+  if (view === 'results') void loadDemandSignals();
   if (view === 'todos') void loadTodos();
   if (view === 'checklists') {
     const params = new URLSearchParams(location.search);
-    const seed = { title: params.get('direction') || '', platform: params.get('platform') || '',
+    const seed = { title: params.get('direction') || '', platform: params.get('platform') || '', batch_id: params.get('checklistBatch') || undefined,
       market: params.get('market') || '', fields: { gap: params.get('gap') || '', next_action: params.get('next') || '' } };
     void renderChecklists($('decision-checklists'), projectData, projectData, checklistSeed || seed);
   }
@@ -925,7 +979,8 @@ function renderResultTable() {
     const isLead = Boolean(row.projection?.is_lead_marker);
     const tr = el('tr', {}, [
       el('td', {}, [select]),
-      el('td', {}, [el('button', { class: 'product-link', text: s.title || '未取得商品标题', onclick: (event) => openProductDrawer(s, event.currentTarget) }),
+      el('td', {}, [productImageButton(s),
+        el('button', { class: 'product-link', text: s.title || '未取得商品标题', onclick: (event) => openProductDrawer(s, event.currentTarget) }),
         isLead ? tag('领先标的', 'ok') : null]),
       renderCell('td', s.price ?? '未获取', { class: `price-column ${s.field_status?.price === '值异常' ? 'abnormal' : ''}` }),
       renderCell('td', [s.shop_name || s.shop, snapshotSite(s)].filter(Boolean).join(' / ') || '未获取'),
@@ -1013,11 +1068,46 @@ function snapshotSite(snapshot) {
   return site === 'taobao' ? '淘宝' : site;
 }
 
+function productImageButton(snapshot, size = 52) {
+  const { thumbnail, image_url: imageUrl, title } = snapshot;
+  const original = typeof imageUrl === 'string' && /^https:\/\//iu.test(imageUrl) ? imageUrl : null;
+  if (!thumbnail && !original) return null;
+  return el('button', {
+    type: 'button', class: `ghost product-image-button${size > 52 ? ' product-thumbnail-detail' : ''}`,
+    'aria-label': title ? `放大图片：${title}` : '放大商品图片',
+    ...(!thumbnail && { text: '查看图片' }),
+    onclick: (event) => openProductImage(original, thumbnail, title, event.currentTarget),
+  }, thumbnail ? [el('img', { class: 'product-thumbnail', src: thumbnail, alt: '', loading: 'lazy', width: size, height: size })] : []);
+}
+
+function openProductImage(original, thumbnail, title, opener) {
+  const dialog = $('product-image-preview');
+  const content = $('product-image-preview-content');
+  const image = el('img', { alt: title || '商品图片', referrerpolicy: 'no-referrer' });
+  image.addEventListener('error', () => {
+    if (thumbnail && image.getAttribute('src') !== thumbnail) {
+      image.src = thumbnail;
+    } else {
+      content.replaceChildren(el('p', { role: 'status', text: '商品图片暂时无法加载。' }));
+    }
+  });
+  $('product-image-preview-title').textContent = title || '商品图片';
+  content.replaceChildren(image);
+  image.src = original || thumbnail;
+  dialog.showModal();
+  dialog.addEventListener('close', () => {
+    content.replaceChildren();
+    if (opener.isConnected) opener.focus();
+  }, { once: true });
+}
+
 function openProductDrawer(snapshot, opener) {
   const drawer = $('product-detail');
   $('product-detail-title').textContent = snapshot.title || '商品详情';
   const box = $('product-detail-body');
   clearNode(box);
+  const photo = productImageButton(snapshot, 160);
+  if (photo) box.append(photo);
   const taobaoSearch = snapshotSite(snapshot) === '淘宝' && snapshot.page_kind === 'PG-2';
   const fields = [[taobaoSearch ? '搜索页展示价（整数部分）' : '展示价', snapshot.price],
     ['价格类型', snapshot.price_type ?? (taobaoSearch ? '待核对实际规格价、起步价或活动价' : null)],
@@ -1126,6 +1216,7 @@ async function loadProviderReports(source, selectedReport) {
         for (const item of items) {
           rows.append(el('div', { class: 'row' }, [
           el('div', { class: 'grow' }, [
+            item.thumbnail ? el('img', { class: 'product-thumbnail', src: item.thumbnail, alt: '', loading: 'lazy', width: 52, height: 52 }) : null,
             el('strong', { text: item.title_zh || item.title }),
             item.title_zh && item.title_zh !== item.title
               ? el('div', { class: 'footnote', text: item.title }) : null,
@@ -1493,13 +1584,17 @@ function bind() {
   const cancelClear = $('btn-clear-no');
   const confirmClear = $('btn-clear-yes');
   $('toast-close').addEventListener('click', () => $('toast').classList.remove('show'));
-  $('btn-clear').addEventListener('click', () => {
+  let clearOpener: HTMLElement | null = null;
+  const openClear = (event: Event) => {
+    clearOpener = event.currentTarget as HTMLElement;
     $('clear-error').textContent = '';
     clearDialog.showModal();
     cancelClear.focus();
-  });
+  };
+  $('btn-clear').addEventListener('click', openClear);
+  $('btn-clear-results').addEventListener('click', openClear);
   cancelClear.addEventListener('click', () => clearDialog.close());
-  clearDialog.addEventListener('close', () => $('btn-clear').focus());
+  clearDialog.addEventListener('close', () => clearOpener?.focus());
   clearDialog.addEventListener('cancel', (event) => {
     if (confirmClear.disabled) event.preventDefault();
   });
@@ -1508,6 +1603,7 @@ function bind() {
     try {
       const r = await post('/api/clear', { confirmToken: 'clear-all-inline-confirm' });
       if (!r.ok) throw new Error([r.message, r.hint].filter(Boolean).join('。'));
+      comparisonSelection.clear();
       clearDialog.close();
       report(r, '已清空；可恢复区保留，点「恢复」或按 Ctrl/⌘+Z 可救回');
       await Promise.all([loadResults(), loadRuns()]);
@@ -1560,6 +1656,14 @@ async function init() {
   await Promise.all([loadState(), loadSites(), loadRuns(), loadEffectivePlan()]);
   await loadProfessionalPlan();
   await loadResults();
+  if (workspaceView === 'results' && params.has('observation')) {
+    const selected = resultRows.find(({ snapshot }) => snapshot.snapshot_id === params.get('observation') && snapshot.record_status === 'stored');
+    if (selected) openProductDrawer(selected.snapshot, $('result-table-title'));
+    else report({ ok: false, message: '该条观察已无法查看。' });
+    const url = new URL(location.href);
+    url.searchParams.delete('observation');
+    history.replaceState(null, '', url);
+  }
   if (params.get('view') === 'config' && params.get('site')) {
     const row = $(`site-row-${params.get('site')}`);
     if (row) {

@@ -1,6 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createAnalysisService, guidedRecommendationView, localAssistantGuidance, needsLocalDraftRepair } from '../../app/core/service/analysis.service.ts';
+import { deriveControlQuery } from '../../app/core/shared/supply-facts.ts';
+import { validateRawFields } from '../../app/core/domain/snapshot/validator.ts';
+
+test('对照词从规则候选中匹配品类后缀', () => {
+  assert.equal(deriveControlQuery('薄桌板免打孔理线夹', ['理线夹']), '理线夹');
+});
+
+test('未命中规则候选时不派生对照词', () => {
+  assert.equal(deriveControlQuery('儿童防晒衣', ['理线夹']), null);
+});
+
+test('未配置候选时没有内置对照词', () => {
+  assert.equal(deriveControlQuery('薄桌板免打孔理线夹'), null);
+});
+
+test('多个品类后缀匹配时优先最长候选', () => {
+  assert.equal(deriveControlQuery('电脑笔记本支架', ['笔记本', '支架', '笔记本支架']), '笔记本支架');
+  assert.equal(deriveControlQuery('笔记本支架', ['支架', '笔记本支架']), null);
+});
 
 test('建议模型去重并拒绝无内容的条目，旧草案优先保留用户手填的具体搜索词', () => {
   const bad = { name: ' ', reason: '用途', check: '规格' };
@@ -128,7 +147,9 @@ function make(rows = []) {
   const settings = { value: { analysis_mode: 'local_only' }, get: async () => ({ data: settings.value }), patch: async (p) => { settings.value = { ...settings.value, ...p }; } };
   const analysis = { get: async (k) => ({ ok: true, data: kv.get(k) || null }), set: async (k, v) => { kv.set(k, v); return { ok: true, data: v }; }, list: async (prefix = '') => ({ ok: true, data: [...kv.entries()].filter(([k]) => k.startsWith(prefix)).map(([key, value]) => ({ key, value })) }) };
   const snapshots = { listAll: async () => ({ data: rows }), findByBatch: async () => ({ data: rows }) };
-  const rules = { get: async () => ({ ok: true, data: { entry_urls: ['https://s.taobao.com/search?q=%E8%BF%9E%E8%A1%A3%E8%A3%99'] } }) };
+  const rules = { get: async () => ({ ok: true, data: {
+    entry_urls: ['https://s.taobao.com/search?q=%E8%BF%9E%E8%A1%A3%E8%A3%99'], control_query_candidates: ['理线夹'],
+  } }) };
   return createAnalysisService({ analysis, settings, snapshots, rules });
 }
 
@@ -150,6 +171,25 @@ test('按查询对照预算，缺价与旧观察不会被归入预算内或错�
   assert.equal(data.conservative_unit_count, 2);
 });
 
+test('页面采到的零元不进入价格分箱和可用价格统计，零条评价仍可用', async () => {
+  const rule = { field_selector_map: { 'PG-2': { price: '.price' } } };
+  const missing = validateRawFields({ price: null }, rule, 'PG-2');
+  const zero = validateRawFields({ price: '0' }, rule, 'PG-2');
+  assert.equal(missing.fields.price, null);
+  assert.equal(zero.fields.price, 0);
+  const s = make([
+    { ...zero.fields, field_status: zero.fieldStatus, record_status: 'stored', review_count: 0 },
+    { price: '0.00', record_status: 'stored' },
+    { price: 20, record_status: 'stored' },
+  ]);
+  const { data } = await s.facts('zero-price');
+  assert.equal(data.raw_observation_count, 3);
+  assert.deepEqual(data.price, { min: 20, max: 20, count: 1 });
+  assert.deepEqual(data.price_bands.map(({ count }) => count), [1, 0, 0, 0, 0]);
+  assert.equal(data.field_availability.find(({ field }) => field === 'price').count, 1);
+  assert.equal(data.field_availability.find(({ field }) => field === 'review_count').count, 1);
+});
+
 test('需求卡先预览再确认，修改后的搜索词成为执行计划', async () => {
   const s = make();
   await s.setMode('agent_assisted');
@@ -167,6 +207,62 @@ test('需求卡先预览再确认，修改后的搜索词成为执行计划', as
   const confirmed = await s.confirmPlan({ sessionId, expectedVersion: 4 });
   assert.equal(confirmed.data.plan.max_price, 50);
   assert.equal(new URL(confirmed.data.plan.units[0].entry_url).searchParams.get('q'), '床边挂篮，免打孔');
+});
+
+test('找机会的对照词可清空，重新读取草案和确认时均不会补回', async () => {
+  const s = make();
+  await s.setMode('agent_assisted');
+  const { data: { session } } = await s.startAgentResearch({ taskType: 'opportunity_discovery' });
+  const sessionId = session.session_id;
+  await s.applyAgentGuidance({ sessionId, expectedVersion: 1,
+    guidance: { type: 'guided_plan', requirements: '找薄桌板免打孔理线夹的选品机会', queries: ['薄桌板免打孔理线夹'] } });
+  const preview = await s.updateGuidedPlan({ sessionId, expectedVersion: 2, action: 'preview' });
+  assert.equal(preview.data.draft.control_query, '理线夹');
+  const edited = await s.updateGuidedPlan({ sessionId, expectedVersion: 3, action: 'edit',
+    queries: ['薄桌板免打孔理线夹'], controlQuery: '' });
+  assert.equal(edited.data.draft.control_query, null);
+  assert.equal((await s.getResearch(sessionId)).data.draft.control_query, null);
+  const confirmed = await s.confirmPlan({ sessionId, expectedVersion: 4 });
+  assert.equal(confirmed.data.plan.units.length, 1);
+  assert.equal(confirmed.data.plan.coverage_mode, 'single_query_exploration');
+});
+
+test('白名单外可手填对照词，修改主词后仍作为独立查询执行', async () => {
+  const s = make();
+  await s.setMode('agent_assisted');
+  const { data: { session } } = await s.startAgentResearch({ taskType: 'opportunity_discovery' });
+  const sessionId = session.session_id;
+  await s.applyAgentGuidance({ sessionId, expectedVersion: 1,
+    guidance: { type: 'guided_plan', requirements: '验证桌面无线', queries: ['桌下理线槽'] } });
+  const preview = await s.updateGuidedPlan({ sessionId, expectedVersion: 2, action: 'preview' });
+  assert.equal(preview.data.draft.control_query, null);
+  const edited = await s.updateGuidedPlan({ sessionId, expectedVersion: 3, action: 'edit',
+    queries: ['桌下理线槽', '桌下线槽', '桌底收纳'], controlQuery: '理线夹' });
+  assert.equal(edited.data.draft.control_query, '理线夹');
+  const resaved = await s.updateGuidedPlan({ sessionId, expectedVersion: 4, action: 'edit',
+    queries: ['加长桌下理线槽', '桌下线槽', '桌底收纳'] });
+  assert.equal(resaved.data.draft.control_query, '理线夹');
+  const confirmed = await s.confirmPlan({ sessionId, expectedVersion: 5 });
+  const units = confirmed.data.plan.units;
+  assert.deepEqual(units.map(({ keyword }) => keyword), ['加长桌下理线槽', '桌下线槽', '桌底收纳', '理线夹']);
+  assert.equal(units[3].role, 'control');
+  assert.equal(units[3].derived_from, undefined);
+  assert.equal(new URL(units[3].entry_url).searchParams.get('q'), '理线夹');
+});
+
+test('只修改主搜索词时会重算自动对照词，预览结果不会保存成手填词', async () => {
+  const s = make();
+  await s.setMode('agent_assisted');
+  const { data: { session } } = await s.startAgentResearch({ taskType: 'opportunity_discovery' });
+  const sessionId = session.session_id;
+  await s.applyAgentGuidance({ sessionId, expectedVersion: 1,
+    guidance: { type: 'guided_plan', requirements: '桌下理线', queries: ['薄桌板免打孔理线夹'] } });
+  const preview = await s.updateGuidedPlan({ sessionId, expectedVersion: 2, action: 'preview' });
+  assert.equal(preview.data.draft.control_query, '理线夹');
+  const scope = await s.updateInterviewScope({ sessionId, expectedVersion: 3, targetSite: 'taobao', queries: ['桌下理线槽'] });
+  assert.equal(scope.data.draft.control_query, null);
+  const confirmed = await s.confirmPlan({ sessionId, expectedVersion: 4 });
+  assert.deepEqual(confirmed.data.plan.units.map(({ keyword }) => keyword), ['桌下理线槽']);
 });
 
 test('返回需求卡可以修改需求与预算，更新后仍要确认搜索词', async () => {

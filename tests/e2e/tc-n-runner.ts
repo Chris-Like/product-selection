@@ -397,7 +397,7 @@ await safe('TC-N66', '等待预检时也能停止', async () => {
     evidence: '停止发生在采集器启动前，未创建轮次，预约释放后无需再停止。' };
 });
 
-await safe('TC-N67', '商品明细和采集轮次独立删除与恢复', async () => {
+await safe('TC-R01', '商品明细和采集轮次独立删除与恢复', async () => {
   const batchId = 'fixture-delete-round';
   const otherBatchId = 'fixture-keep-round';
   const endedAt = new Date().toISOString();
@@ -432,7 +432,7 @@ await safe('TC-N67', '商品明细和采集轮次独立删除与恢复', async (
   };
 });
 
-await safe('TC-N68', '永久删除需确认，仅作用于仍在回收区的目标', async () => {
+await safe('TC-R02', '永久删除需确认，仅作用于仍在回收区的目标', async () => {
   const batchId = 'fixture-delete-round';
   const otherBatchId = 'fixture-keep-round';
   const deleteItem = () => rt.submit({ type: 'SNAPSHOT_DELETE', batchId, snapshotId: 'delete-item' });
@@ -459,7 +459,7 @@ await safe('TC-N68', '永久删除需确认，仅作用于仍在回收区的目�
   };
 });
 
-await safe('TC-N69', '文件替换暂时失败可重试，重启后中断轮次保留已入库记录', async () => {
+await safe('TC-R03', '文件替换暂时失败可重试，重启后中断轮次保留已入库记录', async () => {
   const batchId = 'fixture-interrupted';
   const originalRename = fs.promises.rename;
   let attempts = 0;
@@ -486,6 +486,134 @@ await safe('TC-N69', '文件替换暂时失败可重试，重启后中断轮次�
       task.state === 'partial' && run.sites[1].status === 'failed' && (await reopened.CommandLogRepository.listPending()).data.length === 0,
     evidence: 'EPERM 后重试写入；重启结束遗留任务，保留已有记录且不重采。',
   };
+});
+
+/* ---------- V2.0 供给结构与证伪 ---------- */
+
+const signalBatch = 'fixture-supply-signals';
+const controlBatch = 'fixture-control-query';
+const createSignalPlan = async (batchId, overrides = {}) => {
+  const intent = await rt.submit({ type: 'INTENT_SET', batchId, keywords: ['薄桌板免打孔理线夹'],
+    task_type: 'opportunity_discovery', falsifier: '有同规格的低价观察', ...overrides });
+  if (!intent.ok) throw new Error(intent.message);
+  const compiled = await rt.submit({ type: 'PLAN_COMPILE', batchId });
+  if (!compiled.ok) throw new Error(compiled.message);
+  return compiled.data;
+};
+const readSignals = async () => (await rt.visibleFacts(signalBatch)).data;
+await safe('TC-N67', '供给结构事实是确定性计算', async () => {
+  const plan = await createSignalPlan(signalBatch);
+  await repos.RunRepository.upsert({ batch_id: signalBatch, state: 'partial', ended_at: new Date().toISOString(),
+    sites: [{ query_id: 'q:1', status: 'done' }, { query_id: 'q:2', status: 'failed' }], plan_units: plan.units });
+  await repos.SnapshotRepository.append({ snapshot_id: 'signal-a', batch_id: signalBatch, query_id: 'q:1',
+    record_status: 'stored', title: 'USB USB 线夹', shop: '示例店', price: 20, sales_display_band: '１万＋人付款' });
+  await repos.SnapshotRepository.append({ snapshot_id: 'signal-b', batch_id: signalBatch, query_id: 'q:1',
+    record_status: 'stored', title: 'usb 线夹', price: 200.01, sales_display_band: '待核对' });
+  const { as_of: firstTime, ...first } = await readSignals();
+  const { as_of: secondTime, ...second } = (await rt.facts(signalBatch)).data;
+  return { pass: JSON.stringify(first) === JSON.stringify(second) && first.price_bands[0].count === 1 &&
+    first.price_bands[4].count === 1 && first.shop_concentration.unattributed === 1 &&
+    first.shop_concentration.top[0]?.share === 0.5 && first.field_availability.find(({ field }) => field === 'shop').rate === 0.5 };
+});
+
+await safe('TC-N68', '标题归一化且保留原始观察', async () => {
+  const facts = await readSignals();
+  const rows = (await repos.SnapshotRepository.findByBatch(signalBatch)).data;
+  return { pass: facts.title_token_frequency.some(({ token, count }) => token === 'usb' && count === 2) &&
+    facts.title_token_frequency.every((item) => Object.keys(item).length === 2) && rows.length === 2 };
+});
+
+await safe('TC-N69', '销量档只描述页面展示值', async () => {
+  const facts = await readSignals();
+  const sales = facts.sales_band_distribution;
+  return { pass: sales.map(({ band }) => band).join('|') === '<50|50–499|500–1999|2000+|unparsed' &&
+    sales[3].count === 1 && sales[4].count === 1 && facts.declaration.includes('页面展示值，非真实成交') };
+});
+
+await safe('TC-N70', '对照词可编辑和删除，失败覆盖如实呈现', async () => {
+  const plan = await createSignalPlan(controlBatch);
+  const edited = await createSignalPlan(controlBatch, { control_query: '桌面理线器' });
+  const removed = await createSignalPlan(controlBatch, { control_query: null });
+  const validation = await createSignalPlan(controlBatch, { task_type: 'direction_validation' });
+  const unsupported = await createSignalPlan(controlBatch, { keywords: ['没有稳定核心词的方向'] });
+  const facts = await readSignals();
+  return { pass: plan.units[1]?.keyword === '理线夹' && plan.units[1]?.derived_from === 'q:1' &&
+    plan.units[1]?.is_estimate === true && plan.coverage_declaration.has_control_query === false &&
+    edited.units[1]?.keyword === '桌面理线器' && !edited.units[1]?.is_estimate &&
+    removed.units.length === 1 && validation.units.length === 1 && unsupported.units.length === 1 &&
+    facts.coverage_declaration.has_control_query === false && facts.coverage_declaration.failed_units.includes('q:2') };
+});
+
+await safe('TC-N71', '三态进入清单，保留用户决定与原始观察', async () => {
+  const { falsifier } = (await rt.counterexample(signalBatch)).data;
+  const before = await rt.submit({ type: 'DECISION_CHECKLIST_SAVE', batchId: signalBatch,
+    title: '理线夹', platform: 'taobao', expectedVersion: 0, decision: 'investigate' });
+  const supported = await rt.submit({ type: 'COUNTEREXAMPLE_SAVE', batchId: signalBatch, expectedVersion: 0,
+    falsifierId: falsifier.id, status: 'supported', observationIds: ['signal-a'], explanation: '同规格低价观察' });
+  const record = (await rt.decisionChecklists()).data.find(({ id }) => id === before.data.id);
+  await createSignalPlan(controlBatch, { falsifier: null });
+  const empty = (await rt.checklistFalsification(controlBatch)).data;
+  return { pass: supported.ok && before.data.falsifications[0]?.status === 'insufficient' &&
+    before.data.falsifications[0]?.stop_draft === null && record.falsifications[0]?.status === 'supported' &&
+    record.falsifications[0]?.evidence[0]?.id === 'signal-a' &&
+    record.falsifications[0]?.stop_draft?.source === 'local_template' &&
+    record.fields.stop_condition === '' && record.decision === 'investigate' &&
+    empty?.status === 'no_falsifier' && empty.stop_draft === null &&
+    (await repos.SnapshotRepository.findByBatch(signalBatch)).data.length === 2 };
+});
+
+await safe('TC-N72', '输出不含综合分、商品排名或预测', async () => {
+  const facts = JSON.stringify(await readSignals());
+  const prohibited = /会爆|建议入手|潜力最高|按潜力排序|"(?:score|rank|forecast|prediction)"/u;
+  return { pass: !prohibited.test(facts) &&
+    !prohibited.test(read('app/web/lib/render.ts')) &&
+    read('skills/auto-pick-studio/references/analysis-playbook.md').includes('不生成综合分、商品名次或销量预测') };
+});
+
+/* ---------- V2.2 需求侧公开线索 ---------- */
+
+const clue = (n, grade = 'secondhand_relay') => ({
+  text: `演练材料 ${n} 描述桌下理线的不同体验`, source_url: `https://source${n}.example.com/article`,
+  relay_note: '演练文章转述的匿名使用体验', evidence_grade: grade,
+});
+const saveDemand = (clues, input = {}) => rt.submit({
+  type: 'DEMAND_SIGNAL_SAVE', report: { query: '薄桌板理线', search_queries: ['薄桌板理线夹不住怎么办', '桌下走线挡住腿怎么办'],
+    as_of: '2026-12-06', prompt_version: 'demand-scan-v1', model_tag: 'fixture', clues, ...input },
+});
+
+await safe('TC-N73', '显式回写与采集计划相互独立', async () => {
+  const before = await rt.runs();
+  const saved = await saveDemand([clue(1)], { score: 99, verdict: 'weak_signal' });
+  const after = await rt.runs();
+  return { pass: saved.ok && saved.data.verdict === 'insufficient' && !Object.hasOwn(saved.data, 'score') &&
+    JSON.stringify(before.data) === JSON.stringify(after.data) &&
+    !(await saveDemand([], { search_queries: ['只有一个检索词'] })).ok };
+});
+
+await safe('TC-N74', '导购正文不落库，线索附公开转述来源', async () => {
+  const saved = await saveDemand([clue(1), clue(2, 'advertorial')], { excluded_count: 1 });
+  return { pass: saved.ok && saved.data.excluded_count === 2 && saved.data.clues.length === 1 &&
+    saved.data.clues[0].evidence_grade === 'secondhand_relay' && saved.data.source === 'public_web_search' &&
+    saved.data.is_estimate && saved.data.as_of === '2026-12-06' && Boolean(saved.data.clues[0].relay_note) &&
+    !(await saveDemand([{ ...clue(1), text: '联系账号 @example_user' }])).ok };
+});
+
+await safe('TC-N75', '弱线索按去重后的二手来源计数', async () => {
+  const weak = await saveDemand([clue(1), clue(2), clue(3)]);
+  const insufficient = await saveDemand([clue(1), { ...clue(2), source_url: `${clue(1).source_url}?utm_source=duplicate` },
+    clue(3, 'firsthand_unverified')]);
+  const none = await saveDemand([clue(1, 'firsthand_unverified'), clue(2, 'advertorial')]);
+  return { pass: weak.data?.verdict === 'weak_signal' && insufficient.data?.verdict === 'insufficient' &&
+    insufficient.data?.clues.length === 2 && none.data?.verdict === 'none' };
+});
+
+await safe('TC-N76', '历史记录保留检索日期与原判定', async () => {
+  const saved = await saveDemand([clue(1)], { as_of: '2026-12-01', query: '历史方向' });
+  await saveDemand([clue(1), clue(2), clue(3)], { query: '历史方向' });
+  const listed = await rt.demandSignals();
+  const history = listed.data?.find(({ id }) => id === saved.data?.id);
+  return { pass: saved.ok && history?.as_of === '2026-12-01' && history.verdict === 'insufficient' &&
+    !(await saveDemand([{ ...clue(1), source_url: 'http://127.0.0.1/article' }])).ok };
 });
 
 /* ---------- 汇总 ---------- */

@@ -7,6 +7,7 @@
  *   node --import tsx scripts/guide.ts session <sessionId>
  *   node --import tsx scripts/guide.ts question <sessionId> <version> <field> <question> [why]
  *   node --import tsx scripts/guide.ts answer <sessionId> <version> <answer>
+ *   node --import tsx scripts/guide.ts scope <sessionId> <version> <targetSite> <queries> [controlQuery]
  *   node --import tsx scripts/guide.ts draft <sessionId> <version> <keyword> [signalWatch] [falsifier] [maxPrice]
  *   node --import tsx scripts/guide.ts confirm <sessionId> <version>
  *   node --import tsx scripts/guide.ts confirm-and-capture <sessionId> <version>
@@ -36,6 +37,9 @@ async function request(method, pathname, body) {
     const view = ['amazon', 'tiktok_shop', 'ozon'].includes(data.platform) ? data.platform : `${data.provider}-research`;
     data.workbench_url = `http://127.0.0.1:${b.port}/?report=${encodeURIComponent(data.id)}#${view}`;
   }
+  if (command === 'demand-scan' && data?.id) {
+    data.results_url = `http://127.0.0.1:${b.port}/?demandSignal=${encodeURIComponent(data.id)}#results`;
+  }
   if (command === 'retail-search') {
     for (const row of data) if (row.report) row.workbench_url = `http://127.0.0.1:${b.port}/?report=${encodeURIComponent(row.report.id)}#retail-research`;
   }
@@ -54,6 +58,14 @@ async function request(method, pathname, body) {
 
 try {
   if (command === 'next') await request('GET', '/api/agent-bridge/next');
+  else if (command === 'demand-scan') {
+    const [filename] = args;
+    if (!filename) throw new Error('用法：demand-scan <结构化结果 JSON 文件>');
+    const report = JSON.parse((await fs.readFile(filename, 'utf8')).replace(/^\uFEFF/u, ''));
+    await request('POST', '/api/agent-bridge/demand-scan', report);
+  } else if (command === 'demand-signals') {
+    await request('GET', '/api/agent-bridge/demand-scan');
+  }
   else if (command === 'retail-search') {
     const [words = '', ceiling] = args;
     const budget = ceiling ? Number(ceiling) : null;
@@ -67,7 +79,10 @@ try {
     await request('POST', '/api/agent-bridge/provider-research', report);
   }
   else if (command === 'readiness') await request('GET', '/api/agent-bridge/readiness');
-  else if (command === 'counterexample') {
+  else if (command === 'facts') {
+    if (!args[0]) throw new Error('用法：facts <batchId>');
+    await request('GET', `/api/agent-bridge/facts?batchId=${encodeURIComponent(args[0])}`);
+  } else if (command === 'counterexample') {
     if (!args[0]) throw new Error('请指定采集轮次');
     await request('GET', `/api/agent-bridge/counterexample?batchId=${encodeURIComponent(args[0])}`);
   } else if (command === 'save-counterexample') {
@@ -89,10 +104,10 @@ try {
     const [sessionId, version, ...answer] = args;
     await request('POST', `/api/agent-bridge/sessions/${encodeURIComponent(sessionId)}`, { action: 'answer', expectedVersion: Number(version), answer: answer.join(' ') });
   } else if (command === 'skip' || command === 'scope') {
-    const [sessionId, version, targetSite, words = ''] = args;
+    const [sessionId, version, targetSite, words = '', controlQuery] = args;
     await request('POST', `/api/agent-bridge/sessions/${encodeURIComponent(sessionId)}`, {
       action: command === 'skip' ? 'answer' : 'scope', expectedVersion: Number(version),
-      ...(command === 'skip' ? { skip: true } : { targetSite, queries: words.split('|') }),
+      ...(command === 'skip' ? { skip: true } : { targetSite, queries: words.split('|'), controlQuery }),
     });
   } else if (command === 'draft' || command === 'stage') {
     const [sessionId, version, keyword, signal_watch = '', falsifier = '检查是否存在与该方向不相符的样本。', maxPrice, requirements] = args;
@@ -107,7 +122,7 @@ try {
     const [sessionId, version] = args;
     await request('POST', `/api/agent-bridge/sessions/${encodeURIComponent(sessionId)}`, { action: command, expectedVersion: Number(version), siteId: 'taobao' });
   } else {
-    throw new Error('用法：start | next | readiness | session | question | answer | skip | scope | stage | preview | draft | confirm | confirm-and-capture | import-research | counterexample | save-counterexample');
+    throw new Error('用法：start | next | readiness | session | question | answer | skip | scope | stage | preview | draft | confirm | confirm-and-capture | import-research | facts | counterexample | save-counterexample');
   }
 } catch (e) {
   console.error(String(e.message || e));

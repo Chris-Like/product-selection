@@ -103,7 +103,8 @@ export function platformCards(container, selection, request, endpoint, configUrl
       const view = data.provider === 'retail_web' ? platform : platform === '1688' ? 'linkfox-research' : platform;
       output.replaceChildren(
         el('p', { class: 'hint', text: [result.previous ? '上次查询结果' : '', data.tool, data.query || data.keyword, data.window || '首页面', data.coverage].filter(Boolean).join(' · ') }),
-        el('ol', {}, data.items.map((item) => el('li', {}, [productLink(item),
+        el('ol', {}, data.items.map((item) => el('li', {}, [
+          item.thumbnail ? el('img', { class: 'product-thumbnail', src: item.thumbnail, alt: '', loading: 'lazy', width: 52, height: 52 }) : null, productLink(item),
           el('p', { class: 'hint', text: [item.supplier, item.price == null ? '' : `${item.price} ${item.currency || ''}（${item.price_type || '展示批发价'}）`,
             item.minimumOrder == null ? '' : `${item.minimumOrder} ${item.unit || ''}起批`, item.tiers,
             item.sales_basis && item.units_sold != null ? `${item.sales_basis}：${item.units_sold}` : '', item.spec].filter(Boolean).join(' · ') }),

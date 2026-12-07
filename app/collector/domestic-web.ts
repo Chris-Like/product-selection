@@ -1,5 +1,6 @@
 import { err, ok } from '../core/shared/result.ts';
 import { loadPlaywright } from './driver.ts';
+import { captureThumbnail } from './thumbnails.ts';
 
 export const domesticWebSites = {
   '1688': { name: '1688', search: (q: string) => `https://s.1688.com/selloffer/offer_search.htm?keywords=${encodeURIComponent(q)}` },
@@ -62,6 +63,7 @@ export async function captureDomesticWeb(site: DomesticWebSite, query: string, a
           href: anchor.href, title: (anchor.querySelector<HTMLElement>('[itemprop="name"]')?.innerText ||
             anchor.getAttribute('aria-label') || anchor.getAttribute('title') || anchor.innerText ||
             anchor.querySelector('img[alt]')?.getAttribute('alt') || '').trim().replace(/\s+/gu, ' ').slice(0, 160),
+          image: anchor.querySelector('img')?.currentSrc,
         })),
     }));
     if (/验证码|安全验证|访问受限|滑块验证|captcha|verify/iu.test(visible.text) || /(?:captcha|verify|punish)/iu.test(pageUrl.pathname)) {
@@ -84,12 +86,13 @@ export async function captureDomesticWeb(site: DomesticWebSite, query: string, a
       const identity = webProductLink(site, link.href);
       if (!identity || seen.has(identity.id) || link.title.length < 3 || /^(?:查看商品|商品详情|去购买|立即购买|查看详情)$/u.test(link.title)) continue;
       seen.add(identity.id);
-      items.push({ ...identity, title: link.title });
+      items.push({ ...identity, title: link.title, image: link.image });
       if (items.length === 20) break;
     }
     if (!items.length) return problem('RULE_MISSING', `${name}网页未露出能核验的商品链接`, '检查商品搜索页和登录状态；也可从该平台导入 Excel');
     return ok({ provider: 'retail_web', platform: site, market: 'CN', query: productPage?.url || query, tool: `${name}网页登录态采集`,
-      window: '本次网页观察', items, coverage: `本页取得 ${items.length} 条可核验商品链接`,
+      window: '本次网页观察', items: await Promise.all(items.map(async ({ image, ...item }) => ({ ...item, thumbnail: await captureThumbnail(image) }))),
+      coverage: `本页取得 ${items.length} 条可核验商品链接`,
       caveat: '仅保存可核验的商品标题和原页，价格、销量和规格待核对。' });
   } catch {
     return problem('STORAGE_FAILED', `${name}网页采集未完成`, '检查网络、浏览器组件和登录状态后重试');

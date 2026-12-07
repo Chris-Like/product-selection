@@ -242,6 +242,7 @@ export async function renderChecklists(container, request, write, seed = {}) {
       dirty = false;
       const candidates = (record.candidates || []).map((candidate) => candidateEditor(candidate, write, connection?.linkfox));
       const title = field('商品方向', record.title);
+      const dismissedStopDrafts = new Set(record.dismissed_stop_drafts || []);
       title.input.maxLength = 160;
       const platform = pick({ '': '待核对', ...names }, record.platform || '');
       const market = field('目标站点代码', record.market);
@@ -340,9 +341,10 @@ export async function renderChecklists(container, request, write, seed = {}) {
         save.disabled = true;
         try {
           const saved = await write('/api/decision-checklists', {
-            id: record.id, expectedVersion: record.version || 0, title: title.input.value, platform: platform.value,
+            id: record.id, expectedVersion: record.version || 0, title: title.input.value, platform: platform.value, batchId: record.batch_id,
             market: market.input.value, sourceNote: source.input.value, decision: decision.value, reportId: report.value,
             fields: Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, value.input.value])),
+            dismissedStopDrafts: [...dismissedStopDrafts],
             candidates: candidates.filter(({ card }) => card.isConnected).map(({ value }) => value()),
           });
           const index = records.findIndex(({ id }) => id === saved.id);
@@ -367,6 +369,47 @@ export async function renderChecklists(container, request, write, seed = {}) {
         : '先在目标站点找可核对的商品或用户需求，再核对同规格货源。';
       let step = initialStep;
       const comparison = el('div');
+      const falsifications = el('div');
+      const stopDrafts = el('div');
+      if (record.falsifications) showFalsifications(record.falsifications);
+      else {
+        const ids = [...new Set([record.batch_id, ...(record.candidates || []).map(({ batchId }) => batchId)].filter(Boolean))];
+        if (ids.length) {
+          falsifications.append(el('p', { role: 'status', text: '正在读取本轮证伪结论…' }));
+          void Promise.all(ids.map((id) => request(`/api/decision-checklists/falsification?batchId=${encodeURIComponent(id)}`)))
+            .then((items) => showFalsifications(items.filter(Boolean)))
+            .catch(() => falsifications.replaceChildren(el('p', { role: 'status', text: '暂时无法读取证伪结论。' })));
+        }
+      }
+      function showFalsifications(items) {
+        const labels = { supported: '已有证据支持证伪', insufficient: '本轮无足够证据核对', no_falsifier: '本轮未设定证伪条件' };
+        falsifications.replaceChildren(...items.map(({ batchId, status, falsifier, evidence, stop_draft }) => {
+          if (stop_draft && !dismissedStopDrafts.has(batchId) && !fields.stop_condition.input.value.trim()) stopDrafts.append(el('div', { class: 'inline-actions' }, [
+            el('p', { class: 'hint', text: `本机生成的停止条件草稿：${stop_draft.text}` }),
+            el('button', { type: 'button', class: 'ghost', text: '填入并编辑', onclick: () => {
+              const input = fields.stop_condition.input;
+              if (!input.value.trim()) { input.value = stop_draft.text; dirty = true; }
+              input.focus();
+            } }),
+            el('button', { type: 'button', class: 'ghost', text: '移除草稿', onclick: (event) => {
+              dismissedStopDrafts.add(batchId);
+              dirty = true;
+              event.currentTarget.parentElement.remove();
+              fields.stop_condition.input.focus();
+            } }),
+          ]));
+          return el('section', { class: 'checklist-task-card' }, [
+            el('h3', { text: '本轮证伪结论' }), el('p', { text: labels[status] }),
+            falsifier && el('p', { text: falsifier.text }),
+            evidence.length > 0 && el('details', {}, [
+              el('summary', { text: `查看引用的 ${evidence.length} 条观察` }),
+              el('ul', {}, evidence.map(({ id, title }) => el('li', {}, [
+                el('a', { href: `/?${new URLSearchParams({ batch: batchId, observation: id })}#results`, text: title || '未获取标题' }),
+              ]))),
+            ]),
+          ]);
+        }));
+      }
       const audit = automaticAudit(candidates, prepareTarget, write);
       const reportFields = el('details', {}, [el('summary', { text: '管理报告关联与证据备注' }),
         el('div', { class: 'professional-plan-form' }, [el('label', {}, ['关联调研报告', report]), source.label])]);
@@ -385,6 +428,7 @@ export async function renderChecklists(container, request, write, seed = {}) {
           headings[1],
           el('div', { class: 'professional-plan-form checklist-market' }, [el('label', {}, ['目标平台', platform]), market.label]),
           audit.panel, targetStatus, summary, reportLink, reportFields,
+          el('a', { href: '/?demandSignal=latest#results', target: '_blank', rel: 'noopener', text: '查看需求侧线索（二手转述）' }),
           ...(candidates.length ? [el('section', { 'aria-label': '候选对照' }, [
             el('h3', { text: '候选商品' }),
             el('div', { class: 'candidate-grid' }, candidates.map(({ card }) => card)),
@@ -393,9 +437,11 @@ export async function renderChecklists(container, request, write, seed = {}) {
         el('section', { class: 'checklist-step' }, [
           headings[2],
           el('p', { class: 'hint', text: `现有依据：${evidenceLabel}` }),
+          falsifications,
           el('div', { class: 'professional-plan-form' }, [
             el('label', {}, ['我的决定', decision]), fields.next_action.label, fields.stop_condition.label, fields.decision_reason.label,
           ]),
+          stopDrafts,
           !record.fields?.next_action ? el('button', { type: 'button', class: 'ghost', text: '填入下一步核对建议', onclick: () => {
             if (!fields.next_action.input.value.trim()) fields.next_action.input.value = nextHint;
             dirty = true;

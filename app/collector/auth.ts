@@ -110,7 +110,7 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
     if (s.timer) clearInterval(s.timer);
     clearTimeout(s.expiry);
     try {
-      const st = await s.context.storageState();
+      const st = await s.readState();
       if (Array.isArray(st.cookies)) s.snapshot = st;
     } catch { /* 窗口已关闭，用最后一次定时快照 */ }
 
@@ -142,6 +142,9 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
   async function beginLogin(siteId, { playwright, url, intervalMs } = {}) {
     if (!playwright) return failure('PLAYWRIGHT_MISSING', { site: siteId });
     if (!url) return failure('RULE_MISSING', { site: siteId, field: '登录入口' });
+    if (siteId === '1688' && sessions.has(siteId)) {
+      return err('AUTH_REQUIRED', '1688 登录窗口已打开', '请在现有窗口完成验证，或先取消本次登录');
+    }
     const cancelled = await cancelLogin(siteId, { silent: true });
     if (!cancelled.ok) return cancelled;
     const prev = await status(siteId);
@@ -152,28 +155,35 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
       const context = await browser.newContext();
       const page = await context.newPage();
       await page.goto(url, { waitUntil: 'domcontentloaded' });
+      // 1688 验证期间只读浏览器 Cookie，避免 storageState 访问页面源以提取网页存储。
+      const readState = siteId === '1688'
+        ? async () => ({ cookies: await context.cookies(), origins: [] })
+        : () => context.storageState();
 
       const target = repos.AuthStateRepository.pathFor(siteId);
       await fs.mkdir(path.dirname(target), { recursive: true });
       const session = {
-        browser, context, page, target, snapshot: null,
+        browser, context, page, target, readState, snapshot: null,
         baseline: 0, timer: null, finalized: false, closed: false,
         prevStatus: prev.status, result: 'none',
       };
       try {
-        const initial = await context.storageState();
+        const initial = await readState();
         session.baseline = Array.isArray(initial.cookies) ? initial.cookies.length : 0;
       } catch { /* 首次状态读不到按 0 处理 */ }
 
+      let reading = false;
       const tick = async () => {
-        if (session.closed) return;
+        if (session.closed || reading) return;
+        reading = true;
         try {
-          const st = await context.storageState();
+          const st = await readState();
           if (!session.closed && Array.isArray(st.cookies)) session.snapshot = st;
         } catch { /* 窗口正在关闭，忽略单次快照 */ }
+        finally { reading = false; }
       };
       await tick();
-      const ms = Math.max(500, Number(intervalMs ?? snapshotIntervalMs) || 1500);
+      const ms = Math.max(siteId === '1688' ? 5000 : 500, Number(intervalMs ?? snapshotIntervalMs) || 1500);
       session.timer = setInterval(() => { void tick(); }, ms);
       session.timer.unref?.();
       sessions.set(siteId, session);

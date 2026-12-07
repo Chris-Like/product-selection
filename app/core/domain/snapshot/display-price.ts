@@ -3,7 +3,7 @@ export function comparableDisplayPrice(snapshot) {
   if ((typeof price !== 'number' && typeof price !== 'string') || String(price).trim() === '') return null;
   if (['未获取', '值异常'].includes(fields?.price)) return null;
   const value = Number(price);
-  return Number.isFinite(value) && value >= 0 ? value : null;
+  return Number.isFinite(value) && value > 0 ? value : null;
 }
 
 export function budgetGroup(price, ceiling) {
