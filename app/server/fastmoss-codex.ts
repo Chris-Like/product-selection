@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { ok, err } from '../core/shared/result.ts';
+import { codexCommand } from './codex-executable.ts';
 
 const run = promisify(execFile);
 const fail = (message, hint) => err('STORAGE_FAILED', message, hint);
@@ -33,7 +34,7 @@ export function readFastMossResult(stdout, market, query, limit) {
 }
 
 export async function queryFastMossViaCodex({ market, query, limit }, {
-  workspace, executable = process.env.AUTO_PICK_CODEX_BIN || 'codex', runner = run,
+  workspace, executable, runner = run,
 } = {}) {
   const prompt = [
     '只调用一次已授权的 fastmoss/product_search 只读工具。不要调用其他工具、读取文件或启动浏览器。',
@@ -43,7 +44,8 @@ export async function queryFastMossViaCodex({ market, query, limit }, {
   ].join('\n');
   let stdout;
   try {
-    ({ stdout } = await runner(executable, ['--ask-for-approval', 'never', '--disable', 'shell_tool',
+    const { file, prefixArgs } = executable ? { file: executable, prefixArgs: [] } : await codexCommand();
+    ({ stdout } = await runner(file, [...prefixArgs, '--ask-for-approval', 'never', '--disable', 'shell_tool',
       '-c', 'web_search="disabled"', 'exec', '--json', '--sandbox', 'read-only',
       '--ephemeral', '--skip-git-repo-check', prompt],
     { cwd: workspace, windowsHide: true, timeout: 230_000, maxBuffer: 4 * 1024 * 1024 }));

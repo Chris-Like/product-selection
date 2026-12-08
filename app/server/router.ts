@@ -106,6 +106,14 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
         if (req.method === 'GET') return reply(res, await runtime.decisionChecklists());
         if (req.method === 'POST') return reply(res, await runtime.submit({ ...body, type: 'DECISION_CHECKLIST_SAVE' }));
       }
+      if (p === '/api/decision-policy') {
+        if (req.method === 'GET') return reply(res, await runtime.decisionSettings());
+        if (req.method === 'POST') return reply(res, await runtime.submit({ ...body, type: 'DECISION_SETTINGS_UPDATE' }));
+      }
+      if (p === '/api/decision-checklists/decision-layer' && req.method === 'POST') {
+        const { commandId, ...input } = body || {};
+        return reply(res, await runtime.submit({ ...input, requestId: input.requestId ?? commandId, type: 'DECISION_LAYER_UPDATE' }));
+      }
       if (p === '/api/decision-checklists/sourcing/1688' && req.method === 'POST') {
         return reply(res, await runtime.sourceCandidate1688(body));
       }

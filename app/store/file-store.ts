@@ -82,21 +82,23 @@ export function createFileStore({ paths }) {
     return db;
   }
 
+  async function writeDatabase(state) {
+    const tmp = `${paths.storeFile}.tmp`;
+    await fs.promises.writeFile(tmp, JSON.stringify(state, null, 2), 'utf8');
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs.promises.rename(tmp, paths.storeFile);
+        break;
+      } catch (error) {
+        if (attempt >= 4 || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+        await delay(50 * 2 ** attempt);
+      }
+    }
+  }
+
   function persist() {
     syncHosts();
-    writeChain = writeChain.catch(() => undefined).then(async () => {
-      const tmp = `${paths.storeFile}.tmp`;
-      await fs.promises.writeFile(tmp, JSON.stringify(db, null, 2), 'utf8');
-      for (let attempt = 0; ; attempt++) {
-        try {
-          await fs.promises.rename(tmp, paths.storeFile);
-          break;
-        } catch (error) {
-          if (attempt >= 4 || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
-          await delay(50 * 2 ** attempt);
-        }
-      }
-    });
+    writeChain = writeChain.catch(() => undefined).then(() => writeDatabase(db));
     return writeChain;
   }
 
@@ -201,9 +203,15 @@ export function createFileStore({ paths }) {
       return ok(s);
     },
     async patch(patch) {
-      const cur = (await this.get()).data;
-      await set(K.settings, { ...cur, ...patch });
-      return ok();
+      await this.get();
+      const write = writeChain.catch(() => undefined).then(async () => {
+        const next = { ...db.kv[K.settings], ...patch };
+        await writeDatabase({ ...db, kv: { ...db.kv, [K.settings]: next } });
+        db.kv[K.settings] = next;
+        return ok();
+      });
+      writeChain = write;
+      return write;
     },
   };
 
@@ -486,6 +494,17 @@ export function createFileStore({ paths }) {
   const AnalysisRepository = {
     async get(key) { return ok(db.kv[`analysis:${key}`] || null); },
     async set(key, value) { await set(`analysis:${key}`, value); return ok(value); },
+    async saveChecklist(id, expectedVersion, value) {
+      const key = `analysis:decision-checklist:${id}`;
+      const write = writeChain.catch(() => undefined).then(async () => {
+        if ((db.kv[key]?.version || 0) !== expectedVersion) return err('STALE_WRITE', '清单已变化', '刷新后查看最新记录');
+        await writeDatabase({ ...db, kv: { ...db.kv, [key]: value } });
+        db.kv[key] = value;
+        return ok(value);
+      });
+      writeChain = write;
+      return write;
+    },
     async list(prefix = '') {
       const full = `analysis:${prefix}`;
       return ok(Object.entries(db.kv).filter(([key]) => key.startsWith(full))

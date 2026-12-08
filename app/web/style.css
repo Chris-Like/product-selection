@@ -1400,3 +1400,114 @@ dialog#clear-confirm[open], .product-drawer[open] { animation: overlay-in var(--
 .product-image-preview h2 { margin: 0; overflow-wrap: anywhere; }
 .product-image-preview form { flex-shrink: 0; }
 .product-image-preview img { display: block; width: 100%; height: min(68vh, 680px); object-fit: contain; }
+
+/* ==========================================================================
+   Focus Flow 增量（2026-12-08）：只用既有 token，不改既有 hook / 断点。
+   §第一批：侧栏分组降权 + 下一步主卡
+   ========================================================================== */
+/* 选品流程组：与平台数据组区分，主流程置顶加粗 */
+.workspace-nav-label.nav-group-primary {
+  color: var(--color-primary-700);
+  font-weight: var(--fw-semibold);
+  border-top: 0;
+  padding-top: var(--space-1);
+}
+.workspace-nav-label.nav-group-primary:first-child { margin-top: 0; }
+/* 下一步主卡：唯一主行动，左侧 3px 主色条（复用 linked-task 视觉语言） */
+.next-step-card {
+  border-left: 3px solid var(--color-primary-600);
+  background: var(--color-primary-50);
+}
+.next-step-label {
+  display: inline-flex;
+  align-items: center;
+  color: var(--color-primary-700);
+  font-size: var(--fs-caption);
+  font-weight: var(--fw-semibold);
+  letter-spacing: .04em;
+  margin-bottom: var(--space-1);
+}
+.next-step-title {
+  margin: 0 0 var(--space-2);
+  font-size: var(--fs-title);
+  line-height: var(--lh-title);
+  font-weight: var(--fw-semibold);
+  color: var(--text-primary);
+}
+/* 采集计划卡：检索词为主角，细化字段降权（保留 details 语义与 id） */
+#professional-plan > summary { font-weight: var(--fw-semibold); }
+#professional-plan .refine-fields { color: var(--text-muted); }
+/* 助手 5 相位：既有 flex 步骤条支持任意步数，仅加末步文案收窄 */
+.guide-stages li { font-size: var(--fs-caption); }
+
+/* §第二批：结果四格观察卡（观察/依据/反例/缺口，只陈述事实不生成结论） */
+.observation-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-3);
+  margin: var(--space-4) 0;
+}
+.obs-cell {
+  min-width: 0;
+  padding: var(--space-4);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+.obs-cell h4 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption);
+  font-weight: var(--fw-semibold);
+  color: var(--text-muted);
+  letter-spacing: .03em;
+}
+.obs-cell p { margin: 0; font-size: var(--fs-body); line-height: var(--lh-body); color: var(--text-secondary); }
+.obs-cell[data-kind='against'] { border-left: 3px solid var(--color-warn); }
+.obs-cell[data-kind='against'] h4 { color: var(--color-warn-text); }
+
+/* 更多操作：危险操作收纳，原生 details 保证键盘可达 */
+.more-actions { position: relative; }
+.more-actions > summary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: var(--space-2) var(--space-3);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--fs-body);
+}
+.more-actions > summary::-webkit-details-marker { display: none; }
+.more-actions > summary::after { content: ' ▾'; }
+.more-actions[open] > summary { background: var(--surface-hover); }
+.more-actions-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + var(--space-1));
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 200px;
+  padding: var(--space-2);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  box-shadow: var(--sh-overlay);
+}
+.more-actions-menu button { justify-content: flex-start; white-space: nowrap; }
+
+/* 窄屏：下一步主卡压缩为紧凑单行，避免把采集按钮挤出首屏（长描述在采集卡展开可见） */
+@media (max-width: 700px) {
+  .guide-stages:not([hidden]) { flex-wrap: wrap; }
+  .guide-stages li:not(:last-child) { flex: 0 0 auto; }
+  .guide-stages li:not(:last-child)::after { display: none; }
+  .next-step-card { padding: var(--space-3); margin-bottom: var(--space-3); }
+  .next-step-title { font-size: var(--fs-body); margin-bottom: var(--space-1); }
+  .next-step-desc, #next-step-desc { display: none; }
+  .next-step-card .inline-actions { margin: var(--space-2) 0 0; }
+}

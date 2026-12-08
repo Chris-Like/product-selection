@@ -64,7 +64,7 @@ export function createCollector(ctx) {
       if (!authRes.ok) {
         return {
           ...base,
-          status: authRes.code === 'AUTH_EXPIRED' ? 'auth_expired' : 'auth_required',
+          status: { AUTH_EXPIRED: 'auth_expired', CAPTCHA_BLOCKED: 'captcha_blocked' }[authRes.code] || 'auth_required',
           reason: authRes.message, hint: authRes.hint,
         };
       }
@@ -101,7 +101,18 @@ export function createCollector(ctx) {
         }
         const extracted = await extractFields(page, rule, kind.pageKind);
         if (extracted.rulePending) {
-          return { ...base, status: 'rule_missing', reason: '语义锚点未回填或页面结构已变' };
+          let reason = '页面没有出现可识别的商品卡，可能仍在加载或页面结构有变化';
+          if (!anchors.length) reason = '当前页型尚未配置商品卡识别规则';
+          else if (siteId === 'taobao' && kind.pageKind === 'PG-2') {
+            try {
+              const loading = page.getByText('加载中...', { exact: true }).first();
+              const login = page.getByText('亲，请登录', { exact: true }).first();
+              if (await loading.isVisible() && await login.isVisible()) {
+                reason = '淘宝搜索页仍在加载，并显示「亲，请登录」；请在基础配置重新登录淘宝后重试';
+              }
+            } catch { /* 页面没有明确提示时沿用商品卡缺失说明 */ }
+          }
+          return { ...base, status: 'rule_missing', reason };
         }
         const url = page.url();
         const fieldResult = {

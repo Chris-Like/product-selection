@@ -372,6 +372,39 @@ await safe('TC-N64', '缺费用只记录，丢弃未支持的利润字段', asyn
   evidence: '保存报价，缺少的平台费用保持空值，利润和成本合计字段未入库。' };
 });
 
+await safe('TC-D05', '方向补证、任务与人工决定经真实仓储挂接', async () => {
+  const fields = { title: '验收用薄桌板理线夹', platform: 'tiktok_shop', market: 'US' };
+  const created = (await rt.submit({ type: 'DECISION_CHECKLIST_SAVE', expectedVersion: 0, ...fields })).data;
+  const update = (current, input) => rt.submit({ type: 'DECISION_LAYER_UPDATE',
+    id: current.id, expectedVersion: current.version, ...input });
+  const observedAt = new Date().toISOString().slice(0, 10);
+  const priorMonth = new Date(`${observedAt.slice(0, 7)}-01T00:00:00Z`);
+  priorMonth.setUTCMonth(priorMonth.getUTCMonth() - 1);
+  const add = { operation: 'add', requestId: 'tc-d05-demand', evidence: {
+    kind: 'monthly_search_volume', sourceRef: '验收样本 / 导出报表', observedAt,
+    month: priorMonth.toISOString().slice(0, 7), keyword: 'cable clip', tool: '验收样本工具', basis: '精确匹配', value: 200, authorized: true,
+  } };
+  const assessed = (await update(created, add)).data;
+  const adopted = (await update(assessed, { operation: 'task', gateId: 'return', state: 'adopted' })).data;
+  const replay = await update(created, add);
+  const conflict = await update(created, { ...add, evidence: { ...add.evidence, value: 1500 } });
+  const decided = (await rt.submit({ type: 'DECISION_CHECKLIST_SAVE', id: adopted.id, expectedVersion: adopted.version,
+    ...fields, decision: 'pause', fields: { decision_reason: '正式阈值待批准' } })).data;
+  const withdrawn = (await update(decided, { operation: 'withdraw', evidenceId: assessed.decision_layer.evidence[0].id })).data;
+  const reopened = await createRepositories(paths);
+  const restored = (await reopened.AnalysisRepository.get(`decision-checklist:${withdrawn.id}`)).data;
+  const [first, second] = restored.decision_layer.snapshots;
+  return {
+    pass: replay.ok && replay.data.version === adopted.version && !conflict.ok
+      && first.signal === 'hold' && first.preview_gates.find(({ id }) => id === 'demand').verdict === 'fail'
+      && assessed.decision_tasks.length <= 3 && assessed.decision_tasks.some(([id]) => id === 'return')
+      && second.revision === first.revision + 1 && second.preview_gates.find(({ id }) => id === 'demand').verdict === 'pending'
+      && restored.decision === 'pause' && restored.decision_layer.decisions[0].gate_revision === first.revision
+      && restored.decision_layer.tasks.return.adoption === 'adopted' && restored.decision_layer.evidence.length === 1,
+    evidence: '真实写入口验证补证、退货卡采纳、中间重放、人工决定及重开后的版本链。',
+  };
+});
+
 await safe('TC-N65', '采集入口互斥，不同命令请求不排队', async () => {
   await rt.submit({ type: 'SITE_TOGGLE', siteId: 'taobao', enabled: false });
   const before = (await rt.runs()).data.length;
@@ -688,6 +721,108 @@ await safe('TC-R06', '建议生成阶段随任务状态更新，等待期间可�
   } finally {
     clearTimeout(timer);
   }
+});
+
+await safe('TC-D01/D02/E03-R1', '测试口径下四态、L2/L3、四线效果及政策换版经正式写入口可达', async () => {
+  const decisionPolicy = {
+    version: 'fixture-r1-v1', approvalRef: '仅验收用样本', approvedAt: '2025-01-01T00:00:00Z',
+    thresholds: { margin: 0.30, demand: 1000, monopoly: 0.80, return: 0.15 },
+    margin: { priceBasis: 'net', costs: ['purchase', 'shipping'] },
+    evidence: { maxAgeDays: 90, minReturnOrders: 100, searchBasis: 'tool_estimate_allowed', monopolyBasis: 'orders', returnBasis: 'fulfilled' },
+    level: { requireTargetListingForL2: true, requireSamplePlanForL3: true },
+  };
+  const testing = await createTaskRuntime({ repos, paths, decisionPolicy });
+  const expectOk = ({ ok, data, message }) => { if (!ok) throw new Error(message); return data; };
+  let record = expectOk(await testing.submit({
+    type: 'DECISION_CHECKLIST_SAVE', expectedVersion: 0, title: 'R1 理线夹', platform: 'tiktok_shop', market: 'US',
+  }));
+  const update = async (input) => {
+    record = expectOk(await testing.submit({ type: 'DECISION_LAYER_UPDATE', id: record.id, expectedVersion: record.version, ...input }));
+    return record.decision_layer.snapshots.at(-1);
+  };
+  const observedAt = new Date().toISOString().slice(0, 10);
+  const monthDate = new Date(`${observedAt.slice(0, 7)}-01T00:00:00Z`);
+  monthDate.setUTCMonth(monthDate.getUTCMonth() - 1);
+  const month = monthDate.toISOString().slice(0, 7);
+  const sku = 'clip-size-a';
+  const keyword = 'cable clip';
+  const add = (kind, input = {}) => update({ operation: 'add', evidence: { kind, sourceRef: '验收来源', observedAt, ...input } });
+  const adopt = (gateId) => update({ operation: 'task', gateId, state: 'adopted' });
+  const start = await update({ operation: 'set_scope', subject: { sku, keyword, searchBasis: 'exact' } });
+  await adopt('margin');
+  await adopt('demand');
+  await adopt('monopoly');
+  const listing = await add('listing_display', { note: '同市场同规格商品' });
+  const demand = { month, keyword, basis: 'exact', tool: '验收工具', authorized: true };
+  const low = await add('monthly_search_volume', { ...demand, value: 999 });
+  await update({ operation: 'withdraw', evidenceId: record.decision_layer.evidence.at(-1).id });
+  await add('monthly_search_volume', { ...demand, value: 1000 });
+  await adopt('return');
+  const metric = { sku, keyword, windowStart: `${month}-01`, windowEnd: observedAt, verified: true };
+  const costs = { basis: 'net', currency: 'USD', price: 100, costs: { purchase: 50, shipping: 20 } };
+  const wrongSku = await add('margin_cost', { ...metric, ...costs, sku: 'other-sku' });
+  const undecided = await add('margin_cost', { ...metric, ...costs });
+  const l2 = await add('supply_difference', { note: '现有夹具过厚，验证薄桌板适配' });
+  await add('market_share', { ...metric, basis: 'orders', numerator: 80, denominator: 100 });
+  await add('return_cohort', { ...metric, basis: 'fulfilled', numerator: 15, denominator: 100 });
+  const l3 = await add('sample_plan', { note: '在约定厚度范围验证稳固程度' });
+  const revised = await createTaskRuntime({ repos, paths, decisionPolicy: {
+    ...decisionPolicy, version: 'fixture-r1-v2', thresholds: { ...decisionPolicy.thresholds, demand: 1001 },
+  } });
+  const changed = expectOk(await revised.submit({
+    type: 'DECISION_LAYER_UPDATE', id: record.id, expectedVersion: record.version, operation: 'evaluate',
+  })).decision_layer.snapshots;
+  return {
+    pass: start.signal === 'hold' && listing.level === 'L1' && low.signal === 'drop'
+      && wrongSku.signal === 'hold' && undecided.signal === 'undecided'
+      && l2.level === 'L2' && l2.signal === 'proceed_to_verify' && l3.level === 'L3'
+      && l3.gates.every(({ verdict }) => verdict === 'pass')
+      && ['margin', 'demand', 'monopoly', 'return'].every((id) => record.decision_layer.tasks[id].effect === 'closed')
+      && changed.at(-2).fingerprint === l3.fingerprint && changed.at(-1).policy_version === 'fixture-r1-v2'
+      && changed.at(-1).revision === l3.revision + 1 && changed.at(-1).signal === 'drop',
+    evidence: '覆盖阈值等号、错 SKU、四态、L1→L2→L3、四线效果关闭及规则换版留痕。',
+  };
+});
+
+await safe('TC-D06', '默认口径仅试算，设置启用与改版重算保留旧结果', async () => {
+  const must = (r) => { if (!r.ok) throw new Error(r.message); return r.data; };
+  const defaults = must(await rt.decisionSettings());
+  const settings = (current, input) => rt.submit({ type: 'DECISION_SETTINGS_UPDATE', expectedVersion: current.version, ...input });
+  const invalid = await settings(defaults, { operation: 'save', config: { ...defaults, formula: 'arbitrary_expression' } });
+  const unconfirmed = await settings(defaults, { operation: 'enable' });
+  const current = new Date().toISOString().slice(0, 10);
+  const month = new Date(`${current.slice(0, 7)}-01T00:00:00Z`);
+  month.setUTCMonth(month.getUTCMonth() - 1);
+  let record = must(await rt.submit({ type: 'DECISION_CHECKLIST_SAVE', expectedVersion: 0,
+    title: '设置验收方向', platform: 'tiktok_shop', market: 'US' }));
+  const mutate = async (input) => {
+    record = must(await rt.submit({ type: 'DECISION_LAYER_UPDATE', id: record.id, expectedVersion: record.version, ...input }));
+    return record.decision_layer.snapshots.at(-1);
+  };
+  await mutate({ operation: 'set_scope', subject: { sku: 'sample-sku', keyword: 'clip', searchBasis: 'exact' } });
+  const draft = await mutate({ operation: 'add', evidence: { kind: 'monthly_search_volume', observedAt: current,
+    month: month.toISOString().slice(0, 7), sourceRef: '验收报表', keyword: 'clip', basis: 'exact', tool: '验收工具',
+    authorized: true, value: 900 } });
+  const enabled = must(await settings(defaults, { operation: 'enable', confirm: true }));
+  const formal = await mutate({ operation: 'evaluate' });
+  const saved = must(await settings(enabled, { operation: 'save', config: { ...enabled,
+    formula: 'full', thresholds: { ...enabled.thresholds, demand: 800 } } }));
+  const stale = must(await rt.decisionChecklists()).find(({ id }) => id === record.id);
+  const edited = await mutate({ operation: 'evaluate' });
+  const persisted = (await (await createRepositories(paths)).SettingsRepository.get()).data.decisionPolicy;
+  const oldActivation = await settings(enabled, { operation: 'enable', confirm: true });
+  return {
+    pass: defaults.version === 'v1.0-default' && defaults.formula === 'simplified' && !defaults.enabledAt
+      && !invalid.ok && !unconfirmed.ok && enabled.version === defaults.version && enabled.enabledAt
+      && draft.signal === 'hold' && draft.gates.every(({ verdict }) => verdict === 'pending')
+      && draft.preview_gates.find(({ id }) => id === 'demand').verdict === 'fail'
+      && formal.signal === 'drop' && formal.policy_version === enabled.version
+      && stale.decision_stale && saved.version !== enabled.version && saved.enabledAt === null
+      && edited.signal === 'hold' && edited.preview_gates.find(({ id }) => id === 'demand').verdict === 'pass'
+      && record.decision_layer.snapshots.at(-2).fingerprint === formal.fingerprint
+      && persisted.version === saved.version && persisted.formula === 'full' && !oldActivation.ok,
+    evidence: '默认试算、拒绝自定义公式及未确认启用、发版后停用、旧快照与设置重启读取均已验证。',
+  };
 });
 
 /* ---------- 汇总 ---------- */

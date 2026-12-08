@@ -54,7 +54,7 @@ function getPlatformView(draft, results = {}) {
 }
 
 function renderPlatformOnly(payload) {
-  showStage(3, '多平台查询');
+  showStage(5, '多平台查询');
   panel.replaceChildren(el('p', { text: payload.draft.requirements }),
     el('p', { class: 'hint', text: '各平台独立查询。可在对应结果卡修改搜索词并单独重试。' }));
   nextCard.hidden = false;
@@ -246,7 +246,7 @@ nextToggle.addEventListener('click', () => {
 
 function renderResult({ session, draft, run, facts, capture_error }) {
   if (run?.ended_at && !run.deleted_at) void loadAssistantHistory();
-  showStage(3, '采集结果');
+  showStage(5, '采集结果');
   clearNode(panel);
   panel.append(el('p', { text: draft.requirements }));
   if (run?.deleted_at) {
@@ -284,7 +284,8 @@ function renderResult({ session, draft, run, facts, capture_error }) {
   const status = { done: '采集完成', partial: '采集部分完成', stopped: '采集已停止',
     not_started: '采集未开始' }[run.state] || '请查看本轮状态';
   panel.append(el('div', { class: 'guide-outcome', dataset: { state: run.state }, role: 'status' }, [
-    el('strong', { text: status }), el('span', { text: `本轮共采集 ${run.stored || 0} 条商品观察。` }),
+    el('strong', { text: run.state === 'partial' && !run.stored ? '本轮未采到商品' : status }),
+    el('span', { text: `本轮共采集 ${run.stored || 0} 条商品观察。` }),
   ]));
   if (run.state === 'done' && !run.stored) {
     panel.append(el('p', { class: 'hint', text: '这轮搜索没有返回商品，可以换一组搜索词再试。' }));
@@ -310,6 +311,15 @@ function renderResult({ session, draft, run, facts, capture_error }) {
     const params = new URLSearchParams({ batch: run.batch_id, assistant: sessionId });
     panel.append(el('a', { href: `/?${params}#results`, text: '查看本轮商品明细' }));
   }
+  // Focus Flow：结果卡内直接给「再找一个商品」主按钮，常用操作 2 次点击内可达。
+  // 复用底部折叠的需求卡（nextToggle + renderIntake），不新增 tab / 弹窗 / 后端调用。
+  panel.append(el('div', { class: 'inline-actions' }, [
+    el('button', { type: 'button', text: '＋ 再找一个商品', onclick: () => {
+      nextCard.hidden = false;
+      if (nextBody.hidden) nextToggle.click();
+      nextCard.scrollIntoView({ block: 'nearest' });
+    } }),
+  ]));
   nextCard.hidden = false;
 }
 
@@ -357,7 +367,7 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
     return;
   }
   if (session.state === 'questioning' && payload.question) {
-    showStage(1, '本轮访谈');
+    showStage(2, '本轮访谈');
     panel.append(el('p', { text: payload.question.question }), el('p', { class: 'hint', text: payload.question.why_now }),
       action('跳过，先看草案', async () => render(await request(endpoint, { action: 'skip', expectedVersion: session.version }))));
     return;
@@ -367,7 +377,7 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
     return;
   }
   if (draft.interview_stopped || !draft.requirements) {
-    showStage(2, '选品草案');
+    showStage(3, '选品草案');
     const site = el('select', { 'aria-label': '目标站点' }, [
       el('option', { value: '', text: '待核对' }), el('option', { value: 'taobao', text: '淘宝' }),
       el('option', { value: 'tiktok_shop', text: 'TikTok Shop' }), el('option', { value: 'amazon', text: '亚马逊' }),
@@ -397,7 +407,8 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
   }
   const needsPreview = showRequirements || session.state === 'requirements_ready';
   const needsDetail = draft.recommendation_status === 'needs_detail' || !draft.recommendations?.length;
-  showStage(needsPreview ? 1 : 2, needsPreview ? '修改需求' : needsDetail ? '补充具体商品或用途' : '选品建议');
+  showStage(needsPreview ? 1 : needsDetail ? 3 : 4,
+    needsPreview ? '修改需求' : needsDetail ? '补充具体商品或用途' : '选品建议');
   if (needsPreview) {
     const requirements = el('textarea', { id: 'guided-requirements', rows: 4, maxlength: 500 });
     requirements.value = draft.requirements;
@@ -695,7 +706,7 @@ function renderIntake(target, initialRequirements, initialPlatforms) {
       throw new Error('请至少选择一个查询平台。');
     }
     if (target === panel) {
-      showStage(2, '正在生成选品建议');
+      showStage(3, '正在生成选品建议');
       step.focus();
     }
     status.textContent = '';

@@ -22,6 +22,7 @@ import { previewRetailWorkbook } from '../core/service/retail-xlsx.ts';
 import { createDirectResearch } from './direct-research.ts';
 import { createSelectionProfiles, selectionContext, conflictsWithSelection } from '../core/service/selection-profile.ts';
 import { createDecisionChecklist } from '../core/service/decision-checklist.ts';
+import { createDecisionSettings } from '../core/service/decision-settings.ts';
 import { createDemandSignalService } from '../core/service/demand-signal.service.ts';
 import { queryFastMossViaCodex } from './fastmoss-codex.ts';
 import { createCollector } from '../collector/run.ts';
@@ -41,7 +42,7 @@ const fixedLoginSites = {
 export async function createTaskRuntime({ repos, paths, generateSelection = generateCodexSelection,
   generateAudit = (evidence) => generateCodexSelection('', { auditEvidence: evidence, signal: AbortSignal.timeout(32_000) }),
   direct = createDirectResearch(),
-  fastMossQuery = queryFastMossViaCodex }) {
+  fastMossQuery = queryFastMossViaCodex, decisionPolicy = null }) {
   const common = {
     snapshots: repos.SnapshotRepository,
     events: repos.EventRepository,
@@ -64,7 +65,9 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   const providerResearch = createProviderResearch(repos.AnalysisRepository);
   const demandSignals = createDemandSignalService(repos.AnalysisRepository);
   const profiles = createSelectionProfiles(repos.SettingsRepository);
-  const checklists = createDecisionChecklist(repos.AnalysisRepository, repos.SnapshotRepository, repos.RunRepository, services.analysis.counterexample);
+  const decisionSettings = await createDecisionSettings(repos.SettingsRepository);
+  const checklists = createDecisionChecklist(repos.AnalysisRepository, repos.SnapshotRepository, repos.RunRepository,
+    services.analysis.counterexample, decisionPolicy, decisionSettings.read);
   const host = createAssistantHost(repos.SettingsRepository, paths.root);
   const alliance = createTaobaoAlliance();
   const assistantJobs = new Map();
@@ -318,6 +321,8 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     },
     SELECTION_PROFILE_UPDATE: (command) => profiles.update(command),
     DECISION_CHECKLIST_SAVE: (command) => checklists.save(command),
+    DECISION_LAYER_UPDATE: (command) => checklists.updateDecisionLayer(command),
+    DECISION_SETTINGS_UPDATE: (command) => decisionSettings.update(command),
     COUNTEREXAMPLE_SAVE: async (command) => {
       if ((await repos.RunRepository.find(command.batchId)).data?.deleted_at) {
         return err('STALE_WRITE', '采集轮次已删除', '恢复轮次后再核对');
@@ -617,6 +622,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       return ok(job);
     },
     decisionChecklists: checklists.list,
+    decisionSettings: decisionSettings.read,
     checklistFalsification: async (batchId) => ok(await checklists.falsification(batchId)),
     todos: async () => ok((await repos.AnalysisRepository.get('workbench:todos')).data || []),
     guidedPlatformQuery,
@@ -779,8 +785,10 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     submit, state, sites: async () => {
       const result = await repos.SiteRepository.list(false);
       if (!result.ok) return result;
-      return ok(await Promise.all(result.data.map(async (site) => site.auth_status === 'logging_in'
-        ? { ...site, auth_status: (await collector.auth.status(site.site_id)).status } : site)));
+      return ok(await Promise.all(result.data.map(async (site) => {
+        const auth = await collector.auth.status(site.site_id);
+        return { ...site, auth_status: auth.status, auth_code: auth.code };
+      })));
     },
     results: async (filters) => {
       const allRuns = (await repos.RunRepository.list(true)).data;

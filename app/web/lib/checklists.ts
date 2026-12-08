@@ -214,6 +214,122 @@ function automaticAudit(candidates, prepareTarget, write) {
   return { panel, update };
 }
 
+function decisionPanel(record, commit) {
+  const layer = record.decision_layer;
+  const snapshot = record.decision_stale ? null : layer?.snapshots.at(-1);
+  const policy = record.decision_policy;
+  const button = (text, payload) => el('button', { type: 'button', class: 'ghost', text, onclick: () => commit(payload) });
+  if (!record.id) return el('p', { class: 'hint', text: '保存核对清单后，可以开始方向评估。' });
+  const kind = pick({ listing_display: '目标站商品展示', repeat_complaint: '重复反馈', monthly_search_volume: '授权工具月搜索量',
+    ...(policy && { margin_cost: '同 SKU 售价与单件费用', market_share: '头部份额', return_cohort: '履约与退货',
+      supply_difference: '供给差异与依据', sample_plan: '买样验证条件' }) }, 'listing_display');
+  const source = field('来源链接或导出文件定位');
+  const date = el('input', { type: 'date', required: '' });
+  const note = field('商品展示或反馈摘要', '', true);
+  const tool = field('工具名称');
+  const keyword = field('代表关键词');
+  const basis = field('搜索口径（例如精确匹配）');
+  const month = el('input', { type: 'month', required: '' });
+  const count = el('input', { type: 'number', min: '0', step: '1', required: '' });
+  const authorized = el('input', { type: 'checkbox' });
+  const subjectSku = field('评估 SKU', layer?.subject?.sku);
+  const subjectKeyword = field('代表关键词', layer?.subject?.keyword);
+  const subjectBasis = field('搜索口径', layer?.subject?.search_basis);
+  const windowStart = el('input', { type: 'date' });
+  const windowEnd = el('input', { type: 'date' });
+  const verified = el('input', { type: 'checkbox' });
+  const number = () => el('input', { type: 'number', min: '0', step: 'any' });
+  const price = number();
+  const numerator = number();
+  const denominator = number();
+  const currency = field('统一币种（三字母代码）');
+  const costInputs = Object.fromEntries((policy?.margin.costs || []).map((key) => [key, number()]));
+  const costLabels = { purchase: '采购', freight: '头程', packaging: '包装', commission: '佣金', advertising: '广告',
+    return_loss: '退货损耗', other: '其他成本' };
+  const marginFields = el('fieldset', { hidden: '' }, [
+    currency.label, el('label', {}, ['同 SKU 单件售价', price]),
+    ...Object.entries(costInputs).map(([key, input]) => el('label', {}, [`单件费用 · ${costLabels[key] || key}`, input])),
+  ]);
+  const ratioFields = el('fieldset', { hidden: '' }, [
+    el('label', {}, ['分子（头部数或退货数）', numerator]), el('label', {}, ['分母（总量或已履约数）', denominator]),
+  ]);
+  const metricFields = el('fieldset', { hidden: '' }, [
+    el('label', {}, ['统计期起日', windowStart]), el('label', {}, ['统计期止日', windowEnd]),
+    el('label', {}, [verified, '确认来源、评估对象和口径匹配；退货材料已过售后观察期']),
+    marginFields, ratioFields,
+  ]);
+  const monthly = el('fieldset', { hidden: '' }, [el('div', { class: 'professional-plan-form' }, [
+    tool.label, keyword.label, basis.label, el('label', {}, ['统计月份', month]),
+    el('label', {}, ['月搜索次数', count]), el('label', {}, [authorized, '已获授权并保留导出材料']),
+  ])]);
+  kind.onchange = () => {
+    monthly.hidden = kind.value !== 'monthly_search_volume';
+    marginFields.hidden = kind.value !== 'margin_cost';
+    ratioFields.hidden = !['market_share', 'return_cohort'].includes(kind.value);
+    metricFields.hidden = marginFields.hidden && ratioFields.hidden;
+    note.label.hidden = !monthly.hidden || !metricFields.hidden;
+  };
+  const add = el('button', { type: 'button', class: 'ghost', text: '追加证据', onclick: () => commit({
+    operation: 'add',
+    evidence: { kind: kind.value, sourceRef: source.input.value, observedAt: date.value, note: note.input.value,
+      ...(metricFields.hidden ? { tool: tool.input.value, keyword: keyword.input.value, basis: basis.input.value, month: month.value,
+        value: count.valueAsNumber, authorized: authorized.checked } : {
+        sku: layer?.subject?.sku, keyword: layer?.subject?.keyword, windowStart: windowStart.value,
+        windowEnd: windowEnd.value, verified: verified.checked,
+        basis: { margin_cost: policy?.margin.priceBasis, market_share: policy?.evidence.monopolyBasis,
+          return_cohort: policy?.evidence.returnBasis }[kind.value],
+        price: price.valueAsNumber, currency: currency.input.value, numerator: numerator.valueAsNumber, denominator: denominator.valueAsNumber,
+        costs: Object.fromEntries(Object.entries(costInputs).map(([key, input]) => [key, input.valueAsNumber])),
+      }) },
+  }) });
+  const signal = { drop: '触发红线，建议暂缓', hold: '关键证据未齐，建议先补证',
+    proceed_to_verify: '证据支持继续验证', undecided: '当前证据不足以给出方向信号' };
+  const states = { proposed: '待采纳', adopted: '已采纳', skipped: '已跳过', not_started: '未开始',
+    in_progress: '进行中', done: '已完成', blocked: '受阻' };
+  return el('section', { class: 'checklist-task-card', 'aria-label': '方向评估', 'data-decision-layer': '' }, [
+    el('h3', { text: '方向评估' }),
+    record.decision_stale ? el('p', { class: 'hint', text: '设置中的口径或启用状态已变化。请重新评估，旧结果仍可在历史中查看。' }) : null,
+    snapshot ? el('p', { text: `${snapshot.level} · ${signal[snapshot.signal]} · 红线已核对 ${snapshot.gates.filter(({ verdict }) => verdict !== 'pending').length}/4` }) : null,
+    policy && !policy.enabled ? el('p', { class: 'hint',
+      text: `${policy.version} 仅用于试算。可在设置中确认启用正式判定。` }) : null,
+    snapshot ? el('ul', {}, snapshot.gates.map(({ label, verdict, reason, gap }) =>
+      el('li', { text: `${label} · ${({ pass: '通过', fail: '触线', pending: '待核对' })[verdict]} · ${reason} ${gap}` }))) : null,
+    snapshot?.preview ? el('p', { class: 'hint', text: `需求试算（示例值待确认） · ${snapshot.preview.keyword} · ${snapshot.preview.month} · ${snapshot.preview.value} 次/月 · ${snapshot.preview.verdict === 'pass' ? '达到' : '低于'}示例阈值 ${snapshot.preview.threshold}` }) : null,
+    snapshot?.preview_gates && !policy?.enabled ? el('details', {}, [el('summary', { text: `四条红线试算 · ${snapshot.preview_version}` }),
+      el('ul', {}, snapshot.preview_gates.map(({ id, label, verdict, value, threshold, reason }) => {
+        const format = (number) => id === 'demand' ? `${number} 次/月` : `${Number((number * 100).toFixed(2))}%`;
+        return el('li', { text: verdict === 'pending' ? `${label} · ${reason}`
+          : `${label} · ${verdict === 'pass' ? '达到试算要求' : '触发试算红线'} · 指标 ${format(value)}，阈值 ${format(threshold)}` });
+      }))]) : null,
+    button(snapshot || record.decision_stale ? '重新评估' : '计算方向信号', { operation: 'evaluate' }),
+    policy && record.platform && record.market ? el('details', {}, [el('summary', { text: '评估 SKU 和检索范围' }),
+      subjectSku.label, subjectKeyword.label, subjectBasis.label,
+      el('button', { type: 'button', class: 'ghost', text: '保存评估范围', onclick: () => commit({ operation: 'set_scope',
+        subject: { sku: subjectSku.input.value, keyword: subjectKeyword.input.value, searchBasis: subjectBasis.input.value } }) }),
+    ]) : null,
+    record.platform && record.market ? el('details', {}, [el('summary', { text: '补录目标站证据' }),
+      el('div', { class: 'professional-plan-form' }, [el('label', {}, ['证据类型', kind]), source.label,
+        el('label', {}, ['观察或导出日期', date]), note.label]), monthly, metricFields, add,
+    ]) : el('p', { class: 'hint', text: '保存目标平台和市场后即可录入证据。' }),
+    ...(layer?.evidence || []).filter((row) => row.scope_revision === layer.scope_revision && !row.withdrawn_at).map((row) =>
+      el('p', {}, [`${row.observed_at} · ${row.note || (row.kind === 'monthly_search_volume' ? `${row.keyword}（${row.month}，${row.value} 次/月）`
+        : row.kind === 'margin_cost' ? `${row.sku} 售价 ${row.price} ${row.currency}` : `${row.sku || row.keyword} · ${row.numerator}/${row.denominator}`)} · ${row.source_ref} `,
+        button('撤回', { operation: 'withdraw', evidenceId: row.id })])),
+    ...(record.decision_tasks || []).map(([gateId, task]) => {
+      const options = task.adoption === 'proposed' ? ['adopted', 'skipped']
+        : task.adoption === 'adopted' && task.execution !== 'done'
+          ? ['in_progress', 'done', 'blocked'].filter((state) => state !== task.execution) : [];
+      return el('article', { class: 'checklist-task-card' }, [
+        el('p', { text: task.text }),
+        el('p', { class: 'hint', text: `${states[task.adoption]} · ${states[task.execution]} · ${({ closed: '缺口已关闭', still_open: '缺口仍在' })[task.effect] || '效果待复核'}` }),
+        ...options.map((state) => button(states[state], { operation: 'task', gateId, state })),
+      ]);
+    }),
+    layer?.snapshots.length ? el('details', {}, [el('summary', { text: '评估历史' }), el('ul', {},
+      layer.snapshots.slice().reverse().map((entry) => el('li', { text: `第 ${entry.revision} 版 · ${entry.evaluated_at} · ${entry.preview_version || entry.policy_version} · ${entry.policy_version === 'pending-approval-v1' ? '试算' : '正式判定'} · ${entry.level} · ${signal[entry.signal]} · ${entry.evidence_ids.length} 条材料` })))]) : null,
+  ]);
+}
+
 export async function renderChecklists(container, request, write, seed = {}) {
   const status = el('p', { role: 'status', 'data-checklists-loading': '', text: '正在读取核对清单…' });
   container.replaceChildren(status);
@@ -368,6 +484,7 @@ export async function renderChecklists(container, request, write, seed = {}) {
         ? '核对同规格竞品、用户使用场景和替代品，记录会推翻这个方向的证据。'
         : '先在目标站点找可核对的商品或用户需求，再核对同规格货源。';
       let step = initialStep;
+      const decisionRequests = new Map();
       const comparison = el('div');
       const falsifications = el('div');
       const stopDrafts = el('div');
@@ -437,6 +554,27 @@ export async function renderChecklists(container, request, write, seed = {}) {
         ]),
         el('section', { class: 'checklist-step' }, [
           headings[2],
+          decisionPanel(record, async (payload) => {
+            if (busy) return;
+            if (dirty) {
+              status.textContent = '请先保存核对清单中的修改，再更新方向评估。';
+              return;
+            }
+            busy = save.disabled = true;
+            try {
+              const key = JSON.stringify(payload);
+              const requestId = decisionRequests.get(key) || crypto.randomUUID();
+              decisionRequests.set(key, requestId);
+              const saved = await write('/api/decision-checklists/decision-layer', { ...payload, requestId, id: record.id, expectedVersion: record.version });
+              const index = records.findIndex(({ id }) => id === saved.id);
+              if (index >= 0) records[index] = saved;
+              draw(saved, step);
+              status.textContent = payload.operation === 'evaluate' && saved.version === record.version
+                ? '重新评估完成，证据与判定口径均无变化，已保留当前版本。'
+                : '方向评估已更新。';
+            } catch (error) { status.textContent = error.message; }
+            finally { busy = save.disabled = false; }
+          }),
           el('p', { class: 'hint', text: `现有依据：${evidenceLabel}` }),
           falsifications,
           el('div', { class: 'professional-plan-form' }, [
@@ -494,6 +632,7 @@ export async function renderChecklists(container, request, write, seed = {}) {
         ])] : [el('p', { class: 'hint', text: '还没有候选商品。也可以先保存方向，或从商品明细勾选候选加入对照。' })]));
       }
       editor.oninput = (event) => {
+        if (event.target.closest('[data-decision-layer]')) return;
         dirty = true;
         if (event.target.closest('.candidate-card')) renderComparison();
       };

@@ -4,6 +4,7 @@ import { isAbsolute } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { ok, err } from '../core/shared/result.ts';
+import { codexCommand } from './codex-executable.ts';
 
 const b64 = (value) => Buffer.from(value, 'utf8').toString('base64');
 const run = promisify(execFile);
@@ -59,7 +60,8 @@ export function createAssistantHost(settings, workspace, env = process.env) {
   }
   async function fastMossStatus() {
     try {
-      const { stdout } = await run(env.AUTO_PICK_CODEX_BIN || 'codex', ['mcp', 'list', '--json'],
+      const { file, prefixArgs } = await codexCommand(env);
+      const { stdout } = await run(file, [...prefixArgs, 'mcp', 'list', '--json'],
         { cwd: workspace, windowsHide: true, timeout: 4000 });
       const servers = JSON.parse(stdout);
       const entry = servers.find((server) =>

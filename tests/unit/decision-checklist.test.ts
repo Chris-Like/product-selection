@@ -3,12 +3,60 @@ import test from 'node:test';
 import { createDecisionChecklist } from '../../app/core/service/decision-checklist.ts';
 import { createAnalysisService } from '../../app/core/service/analysis.service.ts';
 import { ok } from '../../app/core/shared/result.ts';
+import { directionSignal } from '../../app/core/service/decision-layer.ts';
 
 const memory = (initial) => {
   const store = new Map(initial);
   return { get: async (key) => ok(store.get(key)), set: async (key, value) => { store.set(key, value); return ok(value); },
     list: async (prefix) => ok([...store].filter(([key]) => key.startsWith(prefix)).map(([, value]) => ({ value }))) };
 };
+
+test('目标站补证仅试算，任务状态、撤回及换市场保留版本与人工决定', async () => {
+  const service = createDecisionChecklist(memory([]), { findByBatch: async () => ok([]) }, { find: async () => ok(null) });
+  const fields = { title: '理线夹', platform: 'tiktok_shop', market: 'US', decision: 'pause' };
+  const initial = (await service.save({ ...fields, expectedVersion: 0 })).data;
+  const update = (record, payload) => service.updateDecisionLayer({ id: record.id, expectedVersion: record.version, ...payload });
+  const observedAt = new Date().toISOString().slice(0, 10);
+  const priorMonth = new Date(`${observedAt.slice(0, 7)}-01T00:00:00Z`);
+  priorMonth.setUTCMonth(priorMonth.getUTCMonth() - 1);
+  const previewDemand = (snapshot) => snapshot.preview_gates.find(({ id }) => id === 'demand');
+  const payload = { operation: 'add', commandId: 'demand-evidence-1', evidence: {
+    kind: 'monthly_search_volume', sourceRef: '授权报表 / 对照页', observedAt, month: priorMonth.toISOString().slice(0, 7),
+    keyword: 'cable clip', tool: '工具', basis: '精确匹配', value: 0, authorized: true,
+  } };
+  const added = (await update(initial, payload)).data;
+  const first = added.decision_layer.snapshots[0];
+  assert.equal(first.signal, 'hold');
+  assert.equal(previewDemand(first).verdict, 'fail');
+  assert.equal(first.gates.find(({ id }) => id === 'demand').verdict, 'pending');
+  assert.equal(added.decision, 'pause');
+  assert.equal((await update(initial, payload)).data.version, added.version);
+  assert.equal((await update(initial, { operation: 'evaluate' })).ok, false);
+  assert.deepEqual(added.decision_tasks.map(([id]) => id), ['margin', 'monopoly', 'return']);
+  assert.match(first.gates.find(({ id }) => id === 'demand').gap, /设置中确认启用/);
+  assert.equal((await update(added, { operation: 'task', gateId: 'return', state: 'done' })).ok, false);
+  const adopted = (await update(added, { operation: 'task', gateId: 'return', state: 'adopted' })).data;
+  const done = (await update(adopted, { operation: 'task', gateId: 'return', state: 'done' })).data;
+  assert.equal(done.decision_layer.tasks.return.effect, 'unreviewed');
+  assert.equal((await update(initial, payload)).data.version, done.version);
+  assert.equal((await update(initial, { ...payload, evidence: { ...payload.evidence, value: 1500 } })).ok, false);
+  const removed = (await update(done, { operation: 'withdraw', evidenceId: added.decision_layer.evidence[0].id })).data;
+  assert.equal(previewDemand(removed.decision_layer.snapshots[0]).value, 0);
+  assert.equal(previewDemand(removed.decision_layer.snapshots.at(-1)).verdict, 'pending');
+  const changed = (await service.save({ ...fields, id: initial.id, expectedVersion: removed.version, market: 'GB' })).data;
+  assert.equal(changed.decision_layer.scope_revision, 2);
+  assert.equal(changed.decision_layer.task_history[0].tasks.return.execution, 'done');
+  assert.deepEqual(changed.decision_layer.snapshots.at(-1).evidence_ids, []);
+});
+
+test('正式方向信号按触线、关键缺口、证据层级依次裁决', () => {
+  const gates = [{ id: 'margin', verdict: 'pending' }, { id: 'demand', verdict: 'pass' }];
+  assert.equal(directionSignal(gates, 'L2'), 'hold');
+  assert.equal(directionSignal([...gates, { id: 'return', verdict: 'fail' }], 'L2'), 'drop');
+  gates[0].verdict = 'pass';
+  assert.equal(directionSignal(gates, 'L2'), 'proceed_to_verify');
+  assert.equal(directionSignal(gates, 'L1'), 'undecided');
+});
 
 test('候选按需保存，来源取自真实观察，观察删除后可继续编辑人工核对项', async () => {
   const row = { snapshot_id: 'a', title: '固定式支架', price: 25, record_status: 'stored' };

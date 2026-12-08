@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { ok, err } from '../shared/result.ts';
+import { decisionRequestSignature, decisionScope, evaluateDecision, readTargetEvidence, visibleDecisionTasks } from './decision-layer.ts';
+import { approvedDecisionPolicy } from './decision-policy.ts';
+import { defaultDecisionSettings, policyForSettings } from './decision-settings.ts';
 
 const clean = (value, cap) => typeof value === 'string' ? value.trim().slice(0, cap) : '';
 const unknown = (text) => err('STORAGE_FAILED', text, '检查核对清单后重试');
@@ -31,7 +34,20 @@ function localPlan(source) {
   };
 }
 
-export function createDecisionChecklist(analysis, snapshots, runs, counterexample?) {
+export function createDecisionChecklist(analysis, snapshots, runs, counterexample?, decisionPolicy?, readDecisionSettings?) {
+  const policy = approvedDecisionPolicy(decisionPolicy);
+  async function policies() {
+    if (policy) return { formal: policy, draft: null };
+    const result = readDecisionSettings ? await readDecisionSettings() : ok(defaultDecisionSettings);
+    if (!result.ok) throw new Error('无法读取判定口径');
+    const draft = policyForSettings(result.data);
+    return { formal: result.data.enabledAt ? approvedDecisionPolicy(draft) : null, draft };
+  }
+  function persistChecklist(record, expectedVersion) {
+    return analysis.saveChecklist
+      ? analysis.saveChecklist(record.id, expectedVersion, record)
+      : analysis.set(`decision-checklist:${record.id}`, record);
+  }
   async function falsification(batchId) {
     if (!counterexample || (await runs.find(batchId)).data?.deleted_at) return null;
     const result = await counterexample(batchId);
@@ -55,7 +71,16 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
 
   async function withEvidence(record) {
     const batches = [...new Set([record.batch_id, ...(record.candidates || []).map(({ batchId }) => batchId)].filter(Boolean))];
-    return { ...record, falsifications: (await Promise.all(batches.map(falsification))).filter(Boolean),
+    const { formal, draft } = await policies();
+    const config = draft || formal;
+    const latest = record.decision_layer?.snapshots.at(-1);
+    const stale = latest && (latest.policy_version !== (formal?.version || 'pending-approval-v1')
+      || (latest.preview_version ?? null) !== (draft?.version ?? null)
+      || (latest.policy_enabled_at ?? null) !== (formal?.approvedAt ?? null));
+    return { ...record, decision_stale: Boolean(stale),
+      decision_tasks: record.decision_layer && !stale ? visibleDecisionTasks(record.decision_layer) : [],
+      ...(config && { decision_policy: { version: config.version, margin: config.margin, evidence: config.evidence, enabled: Boolean(formal) } }),
+      falsifications: (await Promise.all(batches.map(falsification))).filter(Boolean),
       candidates: await Promise.all((record.candidates || []).map(async (item) => {
       const source = await observation(item);
       return { ...item, observation: source, sourcing: source ? (await analysis.get(sourcingKey(item))).data : null,
@@ -202,8 +227,82 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
       decision: ['investigate', 'sample', 'pause', 'abandon'].includes(input.decision) ? input.decision : null,
       updated_at: new Date().toISOString(),
     };
-    await analysis.set(key, record);
+    if (existing?.decision_layer) {
+      const layer = existing.decision_layer;
+      const scopeChanged = decisionScope(existing) !== decisionScope(record);
+      const scoped = scopeChanged ? { ...layer, scope_revision: layer.scope_revision + 1, tasks: {},
+        task_history: [...(layer.task_history || []), { scope_revision: layer.scope_revision, tasks: layer.tasks }] } : layer;
+      const decisionEvents = layer.decisions || [];
+      const decisionChanged = existing.decision !== record.decision
+        || ['decision_reason', 'next_action', 'stop_condition'].some((field) => existing.fields?.[field] !== record.fields[field]);
+      const { formal, draft } = await policies();
+      record.decision_layer = evaluateDecision(record, {
+        ...scoped, decisions: decisionChanged ? [...decisionEvents, {
+          value: record.decision, recorded_at: record.updated_at, scope_revision: scoped.scope_revision,
+          gate_revision: scopeChanged ? null : layer.snapshots.at(-1)?.revision ?? null,
+          reason: record.fields.decision_reason, next_action: record.fields.next_action, stop_condition: record.fields.stop_condition,
+        }] : decisionEvents,
+      }, record.updated_at, formal, draft);
+    }
+    const written = await persistChecklist(record, input.expectedVersion);
+    if (!written.ok) return written;
     return ok(await withEvidence(record));
   }
-  return { list, save, source1688, auditRetail, suggestAudit, falsification };
+
+  async function updateDecisionLayer(input) {
+    if (typeof input.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(input.id)) return unknown('清单标识无效');
+    const key = `decision-checklist:${input.id}`;
+    const record = (await analysis.get(key)).data;
+    const requestId = input.requestId || input.commandId;
+    if (requestId != null && (typeof requestId !== 'string' || requestId.length > 160)) return unknown('请求标识无效');
+    const signature = decisionRequestSignature(input);
+    const processed = record?.decision_layer?.processed_commands || [];
+    const replay = requestId && processed.find(({ id }) => id === requestId);
+    if (replay) return replay.signature === signature ? ok(await withEvidence(record)) : unknown('同一个请求标识对应了不同的操作');
+    if (!record || record.version !== input.expectedVersion) return err('STALE_WRITE', '清单已变化', '刷新后查看最新记录');
+    const now = new Date().toISOString();
+    const base = record.decision_layer || { scope_revision: 1, evidence: [], snapshots: [], decisions: [], tasks: {} };
+    let layer = base;
+    if (input.operation === 'set_scope') {
+      if (!record.platform || !record.market) return unknown('请先保存目标平台与市场');
+      const subject = { sku: clean(input.subject?.sku, 300), keyword: clean(input.subject?.keyword, 300),
+        search_basis: clean(input.subject?.searchBasis, 300) };
+      if (!subject.keyword || !subject.search_basis) return unknown('请填写代表关键词和搜索口径');
+      if (JSON.stringify(subject) !== JSON.stringify(layer.subject)) {
+        layer = { ...layer, subject };
+        if (base.subject || base.evidence.length) layer = { ...layer, scope_revision: layer.scope_revision + 1, tasks: {},
+          task_history: [...(layer.task_history || []), { scope_revision: base.scope_revision, tasks: base.tasks }] };
+      }
+    } else if (input.operation === 'add') {
+      const evidence = readTargetEvidence(input.evidence, record, layer.scope_revision, randomUUID(), now);
+      if (!evidence) return unknown('证据未保存，请核对来源、日期、评估对象和必填指标；月搜索量须来自完整月份的授权导出');
+      layer = { ...layer, evidence: [...layer.evidence, evidence] };
+    } else if (input.operation === 'withdraw') {
+      const row = layer.evidence.find(({ id }) => id === input.evidenceId);
+      if (!row || row.withdrawn_at || row.scope_revision !== layer.scope_revision) return unknown('找不到当前范围内的有效证据');
+      layer = { ...layer, evidence: layer.evidence.map((item) => item === row ? { ...row, withdrawn_at: now } : item) };
+    } else if (input.operation === 'task') {
+      const previous = Object.hasOwn(layer.tasks, input.gateId) && layer.tasks[input.gateId];
+      if (!previous || !visibleDecisionTasks(layer).some(([id]) => id === input.gateId)) return unknown('找不到当前验证任务');
+      const events = previous.events || [];
+      if (['adopted', 'skipped'].includes(input.state) && previous.adoption === 'proposed') {
+        layer = { ...layer, tasks: { ...layer.tasks, [input.gateId]: { ...previous, adoption: input.state,
+          events: [...events, { axis: 'adoption', state: input.state, at: now }] } } };
+      } else if (previous.adoption === 'adopted' && previous.execution !== 'done' && input.state !== previous.execution
+        && ['in_progress', 'done', 'blocked'].includes(input.state)) {
+        layer = { ...layer, tasks: { ...layer.tasks, [input.gateId]: { ...previous, execution: input.state,
+          events: [...events, { axis: 'execution', state: input.state, at: now }] } } };
+      } else return unknown('任务状态已变化');
+    } else if (input.operation !== 'evaluate') return unknown('评估操作无效');
+    const { formal, draft } = await policies();
+    const evaluated = evaluateDecision(record, layer, now, formal, draft);
+    if (evaluated === base) return ok(await withEvidence(record));
+    const updated = { ...record, decision_layer: { ...evaluated, processed_commands: requestId
+      ? [...processed, { id: requestId, signature }].slice(-128) : processed },
+      version: record.version + 1, updated_at: now };
+    const written = await persistChecklist(updated, input.expectedVersion);
+    if (!written.ok) return written;
+    return ok(await withEvidence(updated));
+  }
+  return { list, save, updateDecisionLayer, source1688, auditRetail, suggestAudit, falsification };
 }

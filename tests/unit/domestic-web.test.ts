@@ -16,17 +16,19 @@ test('网页登录态只用于本平台，并从本次落地页保存可核验�
   let target = '';
   let closed = false;
   let blocked = false;
+  let loginRequired = false;
+  const marks: string[] = [];
   const auth = { requireValid: async (site: string) => {
     assert.equal(site, 'pinduoduo');
     return { ok: true, data: { path: '/local/auth.json' } };
-  } };
+  }, mark: async (site: string, status: string) => { assert.equal(site, 'pinduoduo'); marks.push(status); } };
   const browser = async () => ({ chromium: { launch: async () => ({
     newContext: async ({ storageState }: { storageState: string }) => {
       assert.equal(storageState, '/local/auth.json');
       return { newPage: async () => ({
         goto: async (url: string) => { target = url; },
         waitForSelector: async () => null,
-        url: () => target,
+        url: () => loginRequired ? 'https://mobile.yangkeduo.com/login' : target,
         evaluate: async () => ({ text: blocked ? '验证码拦截' : '支架搜索结果', links: [
           { href: 'https://mobile.yangkeduo.com/goods.html?goods_id=123456', title: '桌面电脑支架' },
           { href: 'https://mobile.yangkeduo.com/goods.html?goods_id=123456', title: '重复商品' },
@@ -41,5 +43,9 @@ test('网页登录态只用于本平台，并从本次落地页保存可核验�
   assert.equal(Object.hasOwn(result.data.items[0], 'price'), false);
   assert.equal(closed, true);
   blocked = true;
-  assert.equal((await captureDomesticWeb('pinduoduo', '电脑支架', auth, browser)).code, 'AUTH_REQUIRED');
+  assert.equal((await captureDomesticWeb('pinduoduo', '电脑支架', auth, browser)).code, 'CAPTCHA_BLOCKED');
+  blocked = false;
+  loginRequired = true;
+  assert.equal((await captureDomesticWeb('pinduoduo', '电脑支架', auth, browser)).code, 'AUTH_EXPIRED');
+  assert.deepEqual(marks, ['captcha_blocked', 'expired']);
 });

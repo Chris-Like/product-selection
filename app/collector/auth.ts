@@ -67,16 +67,20 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
     const target = repos.AuthStateRepository.pathFor(siteId);
     const state = exists ? await readStorageState(target) : null;
     const loggingIn = sessions.has(siteId);
-    const storedStatus = meta.status === 'logging_in' && !loggingIn
-      ? state ? (storageStateExpired(state) ? 'expired' : 'valid') : 'unknown'
-      : meta.status;
+    const cookieCount = Array.isArray(state?.cookies) ? state.cookies.length : 0;
+    const status = loggingIn ? 'logging_in'
+      : !cookieCount ? 'unknown'
+      : meta.status === 'expired' || storageStateExpired(state) ? 'expired'
+      : meta.status === 'captcha_blocked' ? 'captcha_blocked'
+      : ['valid', 'logging_in'].includes(meta.status) ? 'valid' : 'unknown';
     return {
       site_id: siteId,
-      status: storedStatus || 'unknown',
+      status,
+      code: { unknown: 'AUTH_REQUIRED', expired: 'AUTH_EXPIRED', captcha_blocked: 'CAPTCHA_BLOCKED' }[status] || null,
       exists,
       path: target,
       updated_at: meta.updated_at || null,
-      cookie_count: Array.isArray(state?.cookies) ? state.cookies.length : 0,
+      cookie_count: cookieCount,
       logging_in: loggingIn,
     };
   }
@@ -90,15 +94,11 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
   /** 采集前门禁：登录态缺失 → AUTH_REQUIRED；cookie 全过期 → AUTH_EXPIRED 并落状态。 */
   async function requireValid(siteId, { markExpired = true } = {}) {
     const s = await status(siteId);
-    if (!s.exists || s.status !== 'valid') {
-      return failure(s.status === 'expired' ? 'AUTH_EXPIRED' : 'AUTH_REQUIRED', { site: siteId });
-    }
-    const state = await readStorageState(s.path);
-    if (!state) return failure('AUTH_REQUIRED', { site: siteId });
-    if (storageStateExpired(state)) {
+    if (s.status === 'expired') {
       if (markExpired) await mark(siteId, 'expired');
       return failure('AUTH_EXPIRED', { site: siteId });
     }
+    if (s.status !== 'valid') return failure(s.code || 'AUTH_REQUIRED', { site: siteId });
     return ok(s);
   }
 
@@ -128,7 +128,7 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
       }
     } else {
       try {
-        await mark(siteId, s.prevStatus === 'valid' ? 'valid' : 'unknown');
+        await mark(siteId, s.prevStatus || 'unknown');
         s.result = 'no_cookies';
       } catch {
         s.result = 'failed';

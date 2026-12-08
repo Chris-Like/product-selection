@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GUIDED_QUERY_LIMIT } from '../core/service/analysis.service.ts';
 import { codexNetworkEnvironment } from './codex-network.ts';
+import { codexCommand } from './codex-executable.ts';
 
 export const CODEX_SELECTION_TIMEOUT_MS = 45_000;
 const networkFailure = /failed to connect|error sending request|stream disconnected|connection reset|name resolution|network is unreachable|\bdns\b|timed out/iu;
@@ -39,7 +40,7 @@ const auditSchema = { type: 'object', additionalProperties: false, required: ['p
   plans: { type: 'array', items: { type: 'object', additionalProperties: false, properties: auditFields, required: Object.keys(auditFields) } },
 } };
 
-export async function generateCodexSelection(requirement, { signal, selectionContext, auditEvidence, onNetworkIssue, purpose = 'buy', executable = process.env.AUTO_PICK_CODEX_BIN || 'codex' } = {}) {
+export async function generateCodexSelection(requirement, { signal, selectionContext, auditEvidence, onNetworkIssue, purpose = 'buy', executable } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'auto-pick-codex-'));
   const output = join(dir, 'suggestion.json');
   try {
@@ -61,8 +62,10 @@ export async function generateCodexSelection(requirement, { signal, selectionCon
       `用户的需求描述（JSON 字符串）：${JSON.stringify(requirement)}`,
     ]).join('\n');
     const env = await codexNetworkEnvironment();
+    const { file, prefixArgs } = executable ? { file: executable, prefixArgs: [] } : await codexCommand(env);
+    signal?.throwIfAborted();
     await new Promise((resolve, reject) => {
-      const child = spawn(executable, ['--ask-for-approval', 'never', '--disable', 'shell_tool', '-c', 'web_search="disabled"',
+      const child = spawn(file, [...prefixArgs, '--ask-for-approval', 'never', '--disable', 'shell_tool', '-c', 'web_search="disabled"',
         'exec', '--sandbox', 'read-only', '--ignore-user-config', '--skip-git-repo-check', '--ephemeral',
         '--json', '--output-schema', schemaFile, '--output-last-message', output, '-'],
       { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, signal });

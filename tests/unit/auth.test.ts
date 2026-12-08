@@ -114,6 +114,10 @@ test('本机 storageState 全过期 → AUTH_EXPIRED 且状态落为 expired', a
   }));
   const repos = stubRepos(dir, { status: 'valid' });
   const auth = createAuthManager({ repos });
+  const status = await auth.status('taobao');
+  assert.equal(status.status, 'expired');
+  assert.equal(status.code, 'AUTH_EXPIRED');
+  assert.equal(repos.status, 'valid');
   const r = await auth.requireValid('taobao');
   assert.equal(r.code, 'AUTH_EXPIRED');
   assert.equal(repos.status, 'expired');

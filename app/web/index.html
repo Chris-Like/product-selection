@@ -24,21 +24,21 @@
 
   <main class="workspace-layout">
     <nav class="workspace-nav" aria-label="专业工作台导航">
+      <span class="workspace-nav-label nav-group-primary">选品流程</span>
       <a href="#tasks" data-workspace-link="tasks" aria-current="page">选品任务</a>
       <a href="#results" data-workspace-link="results">商品结果</a>
       <a href="#checklists" data-workspace-link="checklists">选品核对清单</a>
       <a href="#todos" data-workspace-link="todos">待办列表</a>
-      <span class="workspace-nav-label">跨境</span>
-      <a href="#amazon" data-workspace-link="amazon">亚马逊</a>
-      <a href="#tiktok_shop" data-workspace-link="tiktok_shop">TikTok Shop</a>
-      <a href="#ozon" data-workspace-link="ozon">Ozon</a>
-      <span class="workspace-nav-label">国内</span>
+      <span class="workspace-nav-label">平台数据</span>
       <a href="#taobao" data-workspace-link="taobao">淘宝</a>
       <a href="#1688" data-workspace-link="1688">1688</a>
       <a href="#pinduoduo" data-workspace-link="pinduoduo">拼多多</a>
       <a href="#douyin" data-workspace-link="douyin">抖音</a>
       <a href="#xiaohongshu" data-workspace-link="xiaohongshu">小红书</a>
-      <span class="workspace-nav-label">其他</span>
+      <a href="#amazon" data-workspace-link="amazon">亚马逊</a>
+      <a href="#tiktok_shop" data-workspace-link="tiktok_shop">TikTok Shop</a>
+      <a href="#ozon" data-workspace-link="ozon">Ozon</a>
+      <span class="workspace-nav-label">报告与导入</span>
       <a href="#retail-research" data-workspace-link="retail-research">国内导入记录</a>
       <a href="#linkfox-research" data-workspace-link="linkfox-research">全部 LinkFox 报告</a>
     </nav>
@@ -54,6 +54,7 @@
     <section id="panel-config" class="panel" aria-labelledby="tab-config" hidden>
       <div id="config" class="card">
         <h2>国内平台登录</h2>
+        <p class="hint">状态来自本机登录记录和平台最近一次明确返回。已保存的登录态仍可能被平台撤销。</p>
         <p class="hint">在打开的平台页面登录或扫码。各平台的登录态分别保存在本机。</p>
         <div id="site-list" class="list"></div>
         <div class="inline-actions">
@@ -98,6 +99,10 @@
           <span id="assistant-connection-status" class="footnote" role="status">尚未检测</span>
         </div>
       </div>
+      <section class="card" aria-labelledby="decision-settings-title">
+        <h2 id="decision-settings-title">方向判定口径</h2>
+        <div id="decision-policy-settings"></div>
+      </section>
       <section class="card" aria-labelledby="data-management-title">
         <h2 id="data-management-title">数据管理</h2>
         <div class="inline-actions">
@@ -124,6 +129,12 @@
         <ul id="todo-list" class="list"></ul>
       </section>
       <section id="tasks" data-workspace-view="tasks">
+        <section id="next-step-card" class="card next-step-card" aria-labelledby="next-step-title" aria-live="polite">
+          <span id="next-step-label" class="next-step-label">下一步</span>
+          <h2 id="next-step-title" class="next-step-title">正在读取当前状态…</h2>
+          <p id="next-step-desc" class="hint"></p>
+          <div id="next-step-actions" class="inline-actions"></div>
+        </section>
         <section id="demand-brief" class="card" hidden aria-label="需求侧线索速览"></section>
       <section id="linked-task" class="card linked-task" aria-labelledby="linked-task-title" hidden>
         <h2 id="linked-task-title">助手选品任务</h2>
@@ -185,6 +196,12 @@
           <span id="scope-note" class="footnote"></span>
         </div>
         <div id="run-outcome" class="plan-summary" role="status"></div>
+        <section id="observation-grid" class="observation-grid" aria-label="本轮观察速览" hidden>
+          <div class="obs-cell" data-kind="observe"><h4>观察</h4><p id="obs-observe"></p></div>
+          <div class="obs-cell" data-kind="basis"><h4>依据</h4><p id="obs-basis"></p></div>
+          <div class="obs-cell" data-kind="against"><h4>反例</h4><p id="obs-against"></p></div>
+          <div class="obs-cell" data-kind="gap"><h4>缺口</h4><p id="obs-gap"></p></div>
+        </section>
         <div class="result-charts">
         <section id="result-chart-panel" class="result-chart-panel" aria-labelledby="result-chart-title" hidden>
           <h3 id="result-chart-title"></h3>
@@ -214,7 +231,12 @@
         <div class="inline-actions">
           <button id="btn-temp-off" class="ghost">临时关闭领先优先</button>
           <button id="btn-counter" class="ghost">反例视图</button>
-          <button id="btn-clear-results" class="ghost danger" type="button" aria-haspopup="dialog">清空全部采集数据</button>
+          <details class="more-actions">
+            <summary>更多</summary>
+            <div class="more-actions-menu">
+              <button id="btn-clear-results" class="ghost danger" type="button" aria-haspopup="dialog">清空全部采集数据</button>
+            </div>
+          </details>
         </div>
         <div id="evidence-controls" class="inline-actions hidden">
           <span id="evidence-status" role="status"></span>

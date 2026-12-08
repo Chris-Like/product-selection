@@ -3,6 +3,7 @@
  * 工作台按任务、结果、数据源和配置切换视图。轮次和助手需求卡可直接打开。
  */
 import { el, renderCell, clearNode, renderSupplyFacts } from './lib/render.js';
+import { renderDecisionSettings } from './lib/decision-settings.js';
 import { createResultChart } from './lib/result-chart.js';
 import { renderSelectionProfile } from './lib/selection-profile.js';
 import { renderChecklists, counterexampleEditor } from './lib/checklists.js';
@@ -180,6 +181,7 @@ async function loadEffectivePlan() {
   if (unchanged) return;
   const box = $('plan-summary');
   clearNode(box);
+  renderNextStep();
   if (activePlan?.units?.length) {
     box.append(el('strong', { text: activePlan.units.map((unit) => unit.keyword || '默认入口').join(' / ') }),
       el('div', { class: 'footnote', text: `已确认 · 来源：${r.data.source === 'assistant' ? '智能选品助手' : '专业工作台'}` }));
@@ -293,10 +295,36 @@ async function confirmProfessionalPlan() {
   await loadEffectivePlan();
 }
 
+/**
+ * Focus Flow 四格观察卡：只把 facts 里已有事实重组为「观察 / 依据 / 反例 / 缺口」四类。
+ * 硬约束：不生成综合分、不排名、不预测；反例为空时明确写"无足够证据核对"，不写"无"；
+ * 缺口列固定为待核对方向，不编造数字或结论。
+ */
+function renderObservationGrid(facts) {
+  const grid = $('observation-grid');
+  if (!grid) return;
+  const count = facts?.raw_observation_count || 0;
+  const queries = facts?.queries || [];
+  const queryCount = queries.length;
+  if (!count && !queryCount) { grid.hidden = true; return; }
+  const hasPrice = Boolean(facts?.price && facts.price.count);
+  const priceText = hasPrice ? `展示价 ${facts.price.min} ~ ${facts.price.max} 元（${facts.price.count} 条）` : '未取得可比展示价';
+  const exclusions = facts?.selection_exclusions || [];
+  const completed = queries.filter(({ status }) => status === 'done').length;
+  $('obs-observe').textContent = `本轮入库 ${count} 条观察，完成 ${completed}/${queryCount} 项检索。`;
+  $('obs-basis').textContent = count ? `来源为本轮页面样本。${priceText}。` : '本轮没有可供核对的商品记录。';
+  $('obs-against').textContent = exclusions.length
+    ? `有 ${exclusions.length} 条标题命中排除条件。反例证据可在本轮的反例核对区查看。`
+    : '反例是否成立，以本轮反例核对记录为准。';
+  $('obs-gap').textContent = '可结合目标市场、供应商报价和到手成本继续核对。';
+  grid.hidden = false;
+}
+
 async function loadFacts(batchId) {
   const request = ++factsRequest;
   const box = $('facts-content');
   clearNode(box);
+  renderObservationGrid(null);
   if (!batchId) {
     showProductChart([]);
     const entries = currentScope === 'all' ? runsCache.slice(-8).reverse().map((run) => ({
@@ -308,6 +336,7 @@ async function loadFacts(batchId) {
   const r = await api(`/api/facts?batchId=${encodeURIComponent(batchId)}`);
   if (request !== factsRequest) return;
   const facts = r.data;
+  renderObservationGrid(facts);
   box.append(counterexampleEditor(batchId, projectData, projectData));
   if (!facts?.raw_observation_count && !facts?.queries?.length) {
     showResultChart('', '', []);
@@ -490,7 +519,10 @@ async function loadDemandSignals() {
 let mountedChecklistSeed: string | null = null;
 function showWorkspace(view, updateUrl = true, checklistSeed) {
   const isConfig = view === 'config';
-  if (isConfig) void checkLinkFoxConnection();
+  if (isConfig) {
+    void checkLinkFoxConnection();
+    void loadSites();
+  }
   const previous = workspaceView;
   workspaceView = view;
   if (updateUrl) {
@@ -609,7 +641,7 @@ function restoreWorkspace() {
 }
 
 const AUTH_LABEL = {
-  valid: '已登录', logging_in: '登录中', expired: '登录已过期',
+  valid: '已保存登录态', logging_in: '登录中', expired: '登录已过期',
   unknown: '未登录', captcha_blocked: '需人工验证',
 };
 
@@ -626,6 +658,7 @@ async function loadSites() {
 
 function renderLoginRow(siteId, name, site) {
   const status = site?.auth_status || 'unknown';
+  const code = site?.auth_code || (status === 'unknown' ? 'AUTH_REQUIRED' : null);
   const loggingIn = status === 'logging_in';
   const terms = el('input', { type: 'checkbox' });
   const login = el('button', { type: 'button', text: status === 'unknown' ? `登录${name}` : `重新登录${name}` });
@@ -646,9 +679,11 @@ function renderLoginRow(siteId, name, site) {
   finish.onclick = () => authorize('/finish', {}, `已保存${name}登录态`, finish);
   const cancel = el('button', { type: 'button', text: `取消${name}登录`, class: 'ghost' });
   cancel.onclick = () => authorize('/cancel', {}, '已取消本次登录', cancel);
-  return el('div', { class: `row site-row${siteId === 'taobao' ? ' attention' : ''}`, id: `site-row-${siteId}`, tabindex: '-1' }, [
+  const attention = siteId === 'taobao' || ['expired', 'captcha_blocked'].includes(status);
+  return el('div', { class: `row site-row${attention ? ' attention' : ''}`, id: `site-row-${siteId}`, tabindex: '-1' }, [
     el('strong', { text: name }),
-    tag(AUTH_LABEL[status] || status, status === 'valid' ? 'ok' : ''),
+    tag(AUTH_LABEL[status] || status, status === 'valid' ? 'ok' : attention && code ? 'warn' : ''),
+    code ? el('code', { class: 'footnote', text: code }) : null,
     !site?.terms_checked ? el('label', { class: 'check' }, [terms, ` 已核验${name}条款`]) : null,
     ...(loggingIn ? [finish, cancel] : [login]),
   ]);
@@ -702,6 +737,63 @@ function renderAuthAlert() {
   if (!names.size) { box.classList.add('hidden'); return; }
   $('auth-alert-text').textContent = `${[...names.values()].join('、')} 的登录态需要重新授权。请到「配置」页点该站的「登录」，本人在打开的浏览器里登录一次；工具不保存、不代填密码。`;
   box.classList.remove('hidden');
+}
+
+/**
+ * Focus Flow「下一步主卡」：由当前状态推导唯一主行动。
+ * 只写新增 DOM；点击动作复用既有按钮 handler，不新增后端调用、不新增确认门。
+ * 优先级：采集中 > 登录过期 > 有生效计划 > 无计划。
+ */
+let previousNextStep = '';
+function renderNextStep() {
+  const label = $('next-step-label');
+  const title = $('next-step-title');
+  const desc = $('next-step-desc');
+  const actions = $('next-step-actions');
+  if (!label || !title || !actions) return;
+  const units = activePlan?.units || [];
+  const authIssue = units.map(({ site_id }) => ({ site_id, status: authStatesCache[site_id]?.status }))
+    .find(({ status }) => ['expired', 'captcha_blocked', 'unknown'].includes(status));
+  const key = JSON.stringify([captureRunning, authIssue, units.map(({ keyword }) => keyword), Boolean(activePlan)]);
+  if (key === previousNextStep) return;
+  previousNextStep = key;
+  clearNode(actions);
+  let text = '';
+  let hint = '';
+  let button = null;
+  if (captureRunning) {
+    label.textContent = '进行中';
+    text = '正在采集，可随时停止';
+    hint = '已采到的内容会保留，停止不会丢数据。';
+    button = el('button', { type: 'button', class: 'ghost', text: '停止采集', onclick: () => $('btn-stop').click() });
+  } else if (authIssue) {
+    label.textContent = '需要先处理';
+    const siteName = domesticPlatforms[authIssue.site_id] || authIssue.site_id;
+    text = `${siteName}：${AUTH_LABEL[authIssue.status]}`;
+    hint = '请在打开的平台页面完成登录或验证。';
+    button = el('button', { type: 'button', text: '去基础配置', onclick: () => switchTab('config') });
+  } else if (activePlan) {
+    const terms = units.map((u) => u.keyword || '默认入口').join(' / ');
+    // 摘要截断：主卡只显示前 2 个检索词，完整范围仍可在采集卡「查看采集范围」展开，不丢信息。
+    const brief = terms.length > 60 ? `${terms.slice(0, 60)}…（共 ${units.length} 个，完整范围见下方采集卡）` : terms;
+    label.textContent = '下一步';
+    text = '按当前生效计划开始采集';
+    hint = `检索词：${brief}。计划已确认，采集前无需再确认。`;
+    button = el('button', { type: 'button', text: '开始采集', onclick: () => $('btn-capture').click() });
+  } else {
+    label.textContent = '从零开始';
+    text = '还没有生效计划，先写检索词生成一份';
+    hint = '每行一个检索词；关注点、反例、预算都可以留空，不阻断。';
+    button = el('button', { type: 'button', text: '去编辑计划', onclick: () => $('btn-edit-plan').click() });
+    actions.append(el('a', { href: '#config', text: '或先配置站点登录', onclick: (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      switchTab('config');
+    } }));
+  }
+  title.textContent = text;
+  desc.textContent = hint;
+  if (button) actions.append(button);
 }
 
 /** 登录窗口期间的轻量状态轮询；窗口结束或到上限即停止，不构成后台自动采集。 */
@@ -763,6 +855,7 @@ function renderProgress(task) {
     ]));
   }
   $('task-message').textContent = task?.message || '';
+  renderNextStep();
 }
 
 function taskKey(task) {
@@ -1720,6 +1813,7 @@ async function init() {
   const boot = await api('/api/bootstrap');
   sessionToken = boot.data?.token || '';
   bind();
+  void renderDecisionSettings($('decision-policy-settings'), projectData);
   api('/api/assistant-host').then((result) => {
     if (!result.ok) throw new Error();
     renderAssistantHost(result.data);

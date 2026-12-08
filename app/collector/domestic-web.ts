@@ -41,7 +41,11 @@ export async function captureDomesticWeb(site: DomesticWebSite, query: string, a
   const { name, search } = domesticWebSites[site];
   const productPage = webProductLink(site, query);
   const state = await auth.requireValid(site);
-  if (!state.ok) return problem(state.code, `请先在基础配置登录${name}`, '完成登录后重试本平台');
+  if (!state.ok) {
+    const message = state.code === 'AUTH_EXPIRED' ? `${name}登录已过期`
+      : state.code === 'CAPTCHA_BLOCKED' ? `${name}需要人工验证` : `${name}未登录`;
+    return problem(state.code, message, '在基础配置完成登录或验证后重试');
+  }
   const playwright = await loadBrowser();
   if (!playwright) return problem('PLAYWRIGHT_MISSING', '本机缺少浏览器采集组件', '使用一键启动脚本安装 Chromium');
   const source = productPage?.url || search(query);
@@ -67,13 +71,16 @@ export async function captureDomesticWeb(site: DomesticWebSite, query: string, a
         })),
     }));
     if (/验证码|安全验证|访问受限|滑块验证|captcha|verify/iu.test(visible.text) || /(?:captcha|verify|punish)/iu.test(pageUrl.pathname)) {
-      return problem('AUTH_REQUIRED', `${name}要求人工验证，本轮未采集`, '在基础配置完成验证后再试');
+      await auth.mark(site, 'captcha_blocked');
+      return problem('CAPTCHA_BLOCKED', `${name}要求人工验证，本轮未采集`, '在基础配置完成验证后再试');
     }
-    if (pageUrl.hostname !== expected.hostname || /(?:login|passport|signin)/iu.test(pageUrl.pathname) ||
+    if (/(?:^|\.)(?:login|passport|signin)\./iu.test(pageUrl.hostname) ||
+      /(?:login|passport|signin)/iu.test(pageUrl.pathname) ||
       /^.{0,25}(?:登录后|请先登录)/u.test(visible.text)) {
-      return problem('AUTH_EXPIRED', `${name}登录态不可用或页面发生跳转`, '回到基础配置重新登录');
+      await auth.mark(site, 'expired');
+      return problem('AUTH_EXPIRED', `${name}登录态不可用，页面要求重新登录`, '回到基础配置重新登录');
     }
-    if (decodeURI(pageUrl.pathname) !== decodeURI(expected.pathname) ||
+    if (pageUrl.hostname !== expected.hostname || decodeURI(pageUrl.pathname) !== decodeURI(expected.pathname) ||
       [...expected.searchParams].some(([key, value]) => pageUrl.searchParams.get(key) !== value)) {
       return problem('PAGE_CHANGED', `${name}未保留这次搜索条件`, '本轮未保存其他页面的数据');
     }
