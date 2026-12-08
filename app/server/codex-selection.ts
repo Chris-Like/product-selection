@@ -3,6 +3,19 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GUIDED_QUERY_LIMIT } from '../core/service/analysis.service.ts';
+import { codexNetworkEnvironment } from './codex-network.ts';
+
+export const CODEX_SELECTION_TIMEOUT_MS = 45_000;
+const networkFailure = /failed to connect|error sending request|stream disconnected|connection reset|name resolution|network is unreachable|\bdns\b|timed out/iu;
+
+export function codexFailureReason(error: unknown, timedOut = false) {
+  if (timedOut) return 'timeout';
+  const message = String(error);
+  if (/找不到 Codex CLI|无法启动 Codex CLI/u.test(message)) return 'cli';
+  if (/登录校验失败/u.test(message)) return 'login';
+  if (/无法连接 Codex 服务/u.test(message)) return 'network';
+  return 'unavailable';
+}
 
 const taskTypes = ['opportunity_discovery', 'direction_validation', 'candidate_follow_up'];
 const properties = {
@@ -26,7 +39,7 @@ const auditSchema = { type: 'object', additionalProperties: false, required: ['p
   plans: { type: 'array', items: { type: 'object', additionalProperties: false, properties: auditFields, required: Object.keys(auditFields) } },
 } };
 
-export async function generateCodexSelection(requirement, { signal, selectionContext, auditEvidence, purpose = 'buy', executable = process.env.AUTO_PICK_CODEX_BIN || 'codex' } = {}) {
+export async function generateCodexSelection(requirement, { signal, selectionContext, auditEvidence, onNetworkIssue, purpose = 'buy', executable = process.env.AUTO_PICK_CODEX_BIN || 'codex' } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'auto-pick-codex-'));
   const output = join(dir, 'suggestion.json');
   try {
@@ -47,20 +60,39 @@ export async function generateCodexSelection(requirement, { signal, selectionCon
       `本轮选品设置（JSON 数据）：${JSON.stringify(selectionContext || null)}`,
       `用户的需求描述（JSON 字符串）：${JSON.stringify(requirement)}`,
     ]).join('\n');
+    const env = await codexNetworkEnvironment();
     await new Promise((resolve, reject) => {
       const child = spawn(executable, ['--ask-for-approval', 'never', '--disable', 'shell_tool', '-c', 'web_search="disabled"',
         'exec', '--sandbox', 'read-only', '--ignore-user-config', '--skip-git-repo-check', '--ephemeral',
-        '--output-schema', schemaFile, '--output-last-message', output, '-'],
-      { cwd: dir, stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true, signal });
+        '--json', '--output-schema', schemaFile, '--output-last-message', output, '-'],
+      { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, signal });
       let diagnostics = '';
       child.stderr.setEncoding('utf8');
-      child.stderr.on('data', (chunk) => { diagnostics = (diagnostics + chunk).slice(-8192); });
+      child.stdout.setEncoding('utf8');
+      function recordDiagnostics(chunk) {
+        diagnostics = (diagnostics + chunk).slice(-8192);
+        if (networkFailure.test(diagnostics)) onNetworkIssue?.();
+      }
+      child.stderr.on('data', recordDiagnostics);
+      // 只读取 CLI 的错误事件，避免把模型输出正文里的字样当作连接问题。
+      let pending = '';
+      child.stdout.on('data', (chunk) => {
+        const lines = (pending + chunk).split('\n');
+        pending = lines.pop().slice(-8192);
+        for (const line of lines) {
+          try {
+            const event = JSON.parse(line);
+            if (event.type === 'error' && typeof event.message === 'string') recordDiagnostics(event.message);
+            if (event.type === 'turn.failed' && typeof event.error?.message === 'string') recordDiagnostics(event.error.message);
+          } catch { /* 忽略非事件输出 */ }
+        }
+      });
       let timedOut = false;
       const timer = setTimeout(() => { timedOut = true; child.kill(); }, 90_000);
       child.stdin.on('error', () => {});
       child.on('error', (error) => {
-        if (error.name === 'AbortError') return;
         clearTimeout(timer);
+        if (error.name === 'AbortError') { reject(error); return; }
         reject(new Error(error.code === 'ENOENT' ? '找不到 Codex CLI。请安装并登录 Codex CLI，或配置 AUTO_PICK_CODEX_BIN。' : '无法启动 Codex CLI。请检查本机安装。'));
       });
       child.on('close', (code) => {
@@ -68,7 +100,7 @@ export async function generateCodexSelection(requirement, { signal, selectionCon
         if (timedOut) reject(new Error('AI 生成建议超时，请重试。'));
         else if (code !== 0 && /\b401\b|unauthorized|not logged in/i.test(diagnostics)) {
           reject(new Error('Codex 登录校验失败，请重新登录 Codex CLI 后重试。'));
-        } else if (code !== 0 && /failed to connect|error sending request|stream disconnected|connection reset|dns/i.test(diagnostics)) {
+        } else if (code !== 0 && networkFailure.test(diagnostics)) {
           reject(new Error('无法连接 Codex 服务。请检查网络后重试。'));
         } else if (code !== 0) reject(new Error('Codex 未能生成建议。请确认 Codex CLI 已登录并能连接，再重试。'));
         else resolve();

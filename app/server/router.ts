@@ -96,6 +96,7 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       if (req.method === 'GET' && p === '/api/state') return reply(res, await runtime.state());
       if (req.method === 'GET' && p === '/api/demand-signals') return reply(res, await runtime.demandSignals());
       if (req.method === 'GET' && p === '/api/assistant-host') return reply(res, await runtime.assistantHost());
+      if (req.method === 'POST' && p === '/api/assistant-host/check') return reply(res, await runtime.checkAssistantConnection());
       if (req.method === 'GET' && p === '/api/assistant-history') return reply(res, await runtime.assistantHistory());
       if (p === '/api/todos') {
         if (req.method === 'GET') return reply(res, await runtime.todos());

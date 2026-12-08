@@ -43,7 +43,7 @@ async function request(method, pathname, body) {
   if (command === 'retail-search') {
     for (const row of data) if (row.report) row.workbench_url = `http://127.0.0.1:${b.port}/?report=${encodeURIComponent(row.report.id)}#retail-research`;
   }
-  if (['stage', 'session'].includes(command) && data?.draft?.requirements) {
+  if (['stage', 'stage-json', 'preview', 'session'].includes(command) && data?.draft?.requirements) {
     data.assistant_url = `http://127.0.0.1:${b.port}/assistant.html?session=${encodeURIComponent(data.session.session_id)}`;
   }
   if (command === 'readiness' || data?.setup) {
@@ -108,6 +108,13 @@ try {
     await request('POST', `/api/agent-bridge/sessions/${encodeURIComponent(sessionId)}`, {
       action: command === 'skip' ? 'answer' : 'scope', expectedVersion: Number(version),
       ...(command === 'skip' ? { skip: true } : { targetSite, queries: words.split('|'), controlQuery }),
+    });
+  } else if (command === 'stage-json') {
+    const [sessionId, version, filename] = args;
+    if (!sessionId || !version || !filename) throw new Error('用法：stage-json <sessionId> <version> <JSON 文件>');
+    const guidance = JSON.parse((await fs.readFile(filename, 'utf8')).replace(/^\uFEFF/u, ''));
+    await request('POST', `/api/agent-bridge/sessions/${encodeURIComponent(sessionId)}`, {
+      action: 'guidance', expectedVersion: Number(version), guidance: { ...guidance, type: 'guided_plan' },
     });
   } else if (command === 'draft' || command === 'stage') {
     const [sessionId, version, keyword, signal_watch = '', falsifier = '检查是否存在与该方向不相符的样本。', maxPrice, requirements] = args;

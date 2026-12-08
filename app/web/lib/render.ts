@@ -38,17 +38,34 @@ export function renderSupplyFacts(facts) {
   if (!shops || !facts.raw_observation_count) return null;
   const names = { title: '标题', shop: '店铺', price: '价格', price_type: '价格类型',
     sales_display_band: '展示销量', review_count: '评价数', spec: '规格' };
-  const list = (title, items) => el('section', {}, [
-    el('h4', { text: title }), el('ul', {}, items.map((text) => el('li', { text }))),
+  const chart = (title, items, maximum = Math.max(1, ...items.map(({ count }) => count))) => el('section', { class: 'supply-chart' }, [
+    el('h4', { text: title }),
+    items.length ? el('ul', { class: 'supply-chart-bars', role: 'list' }, items.map(({ label, count, value, missing }) =>
+      el('li', { class: 'supply-chart-row' }, [
+        el('span', { class: 'supply-chart-label', text: label }),
+        el('span', { class: 'supply-chart-track', 'aria-hidden': 'true' }, [
+          el('span', { class: missing ? 'supply-chart-fill is-missing' : 'supply-chart-fill',
+            style: `width:${Math.max(0, Math.min(100, 100 * count / maximum))}%` }),
+        ]),
+        el('span', { class: 'supply-chart-value', text: value || `${count} 条` }),
+      ]))) : el('p', { class: 'hint', text: '本轮无可统计项。' }),
   ]);
-  return el('details', {}, [
+  return el('details', { class: 'supply-facts' }, [
     el('summary', { text: '查看样本供给结构' }),
-    list('店铺分布（最多展示 10 家）', [...shops.top.map(({ shop, count, share }) => `${shop} · ${count} 条（${Math.round(share * 100)}%）`),
-      `缺少店铺归属 · ${shops.unattributed} 条`]),
-    list('标题词频（同一条观察内重复词计一次）', tokens.length
-      ? tokens.map(({ token, count }) => `${token} · ${count} 条`) : ['无可统计词条']),
-    list('展示价分布（示例分箱）', prices.map(({ band, count }) => `${band} · ${count} 条`)),
-    list('销量档（页面展示值，非真实成交，示例分档）', sales.map(({ band, count }) => `${band === 'unparsed' ? '未获取或无法解析' : band} · ${count} 条`)),
-    list('字段可用情况', fields.map(({ field, count, total }) => `${names[field] || field} · ${count}/${total} 条`)),
+    el('p', { class: 'hint', text: `本轮共 ${facts.raw_observation_count} 条便利样本。柱长按各组最大条数计算，字段可用情况按本轮样本总数计算。` }),
+    el('div', { class: 'supply-chart-grid' }, [
+      chart('店铺分布（最多展示 10 家）', [
+        ...shops.top.map(({ shop, count, share }) => ({ label: shop, count, value: `${count} 条（${Math.round(share * 100)}%）` })),
+        { label: '缺少店铺归属', count: shops.unattributed, missing: true },
+      ]),
+      chart('标题词频（同一条观察内重复词计一次）', tokens.map(({ token, count }) => ({ label: token, count }))),
+      chart('展示价分布（元，示例分箱）', prices.map(({ band, count }) => ({ label: band, count }))),
+      chart('销量档（页面展示值，非真实成交，示例分档）', sales.map(({ band, count }) => ({
+        label: band === 'unparsed' ? '未获取或无法解析' : band, count, missing: band === 'unparsed',
+      }))),
+      chart('字段可用情况', fields.map(({ field, count, total }) => ({
+        label: names[field] || field, count, value: `${count}/${total} 条`,
+      })), facts.raw_observation_count),
+    ]),
   ]);
 }

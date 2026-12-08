@@ -1018,6 +1018,16 @@ td.abnormal { color: var(--color-danger); font-weight: var(--fw-medium); }
   border-radius: var(--radius-md);
 }
 .result-facts:not(:empty) { margin-top: var(--space-3); }
+.supply-chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 12px; }
+.supply-chart { min-width: 0; padding: 12px; border: 1px solid var(--color-primary-100); border-radius: 8px; }
+.supply-chart h4 { margin: 0 0 8px; }
+.supply-chart-bars { list-style: none; margin: 0; padding: 0; }
+.supply-chart-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(35px, 1fr) minmax(0, max-content); align-items: center; gap: 8px; padding-block: 4px; }
+.supply-chart-label { overflow-wrap: anywhere; }
+.supply-chart-track { height: 8px; overflow: hidden; border-radius: 4px; background: var(--color-primary-100); }
+.supply-chart-fill { display: block; height: 100%; border-radius: inherit; background: var(--color-primary-600); }
+.supply-chart-fill.is-missing { background: var(--text-muted); }
+.supply-chart-value { text-align: end; font-variant-numeric: tabular-nums; }
 .result-facts .row { margin-bottom: 6px; }
 .evidence-options { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .evidence-options button[aria-pressed='true'] {

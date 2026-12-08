@@ -506,7 +506,7 @@ export function createAnalysisService({ analysis, settings, snapshots, rules, re
     return startResearch({ ...c, mode: 'agent_assisted' }, context);
   }
   async function applyAgentGuidance(c = {}) {
-    const found = await getResearch(c.sessionId);
+    const found = await getResearch(c.sessionId, { previewControl: false });
     if (!found.ok) return found;
     const session = found.data.session;
     const type = c.guidance?.type;
@@ -542,6 +542,9 @@ export function createAnalysisService({ analysis, settings, snapshots, rules, re
       if (guided && c.localFallback) {
         draft.source = 'local_template';
         draft.local_fallback = true;
+        if (['timeout', 'cli', 'login', 'network', 'unavailable', 'no_recommendations'].includes(c.localFallbackReason)) {
+          draft.local_fallback_reason = c.localFallbackReason;
+        }
         draft.requirements_summary = c.guidance.summary || null;
       }
       if (guided && Array.isArray(c.guidance.recommendations)) {
@@ -553,6 +556,14 @@ export function createAnalysisService({ analysis, settings, snapshots, rules, re
       if (guided && c.platformSelection?.length) {
         draft.guided_platforms = c.platformSelection.map(({ platform, market }) => ({ platform, market }));
       }
+      if (guided && revisingGuide) {
+        const previous = found.data.draft;
+        draft.guided_platforms = previous.guided_platforms || draft.guided_platforms;
+        draft.control_query = previous.control_query;
+        draft.max_price = previous.max_price ?? draft.max_price;
+        draft.requirements = previous.requirements;
+      }
+      if (guided) draft.purpose = found.data.draft?.purpose || c.purpose;
       if (guided && (!draft.requirements || !queries.length)) {
         return err('STORAGE_FAILED', '需求或搜索词建议为空', '先补齐需求摘要和至少一个搜索词');
       }

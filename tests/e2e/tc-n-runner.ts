@@ -639,6 +639,57 @@ await safe('TC-N76', '历史记录保留检索日期与原判定', async () => {
     !(await saveDemand([{ ...clue(1), source_url: 'http://127.0.0.1/article' }])).ok };
 });
 
+await safe('TC-R05', 'AI 连接检测走实际生成入口且不写入选品任务', async () => {
+  let probes = 0;
+  let fail = false;
+  const testing = await createTaskRuntime({ repos, paths, generateSelection: async (text, { signal }) => {
+    probes += 1;
+    if (!text.includes('连接测试') || !signal) throw new Error('没有发出测试请求');
+    if (fail) throw new Error('Codex 登录校验失败，请重新登录 Codex CLI 后重试。');
+    return { queries: ['A5 笔记本'] };
+  } });
+  await testing.submit({ type: 'ASSISTANT_HOST_UPDATE', host: 'codex' });
+  const before = (await repos.AnalysisRepository.list('session:')).data.length;
+  const [success, duplicate] = await Promise.all([testing.checkAssistantConnection(), testing.checkAssistantConnection()]);
+  fail = true;
+  const login = await testing.checkAssistantConnection();
+  await testing.submit({ type: 'ASSISTANT_HOST_UPDATE', host: 'workbuddy' });
+  const wb = await testing.checkAssistantConnection();
+  return { pass: success.data?.state === 'connected' && duplicate.data?.state === 'connected' &&
+    login.data?.state === 'login' && wb.data?.host === 'workbuddy' && ['manual', 'prefill'].includes(wb.data?.state) &&
+    probes === 2 && (await repos.AnalysisRepository.list('session:')).data.length === before };
+});
+
+await safe('TC-R06', '建议生成阶段随任务状态更新，等待期间可取消', async () => {
+  let entered;
+  let disconnect;
+  const generating = new Promise((resolve) => { entered = resolve; });
+  const testing = await createTaskRuntime({ repos, paths, generateSelection: (_text, { signal, onNetworkIssue }) =>
+    new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      disconnect = onNetworkIssue;
+      entered();
+    }),
+  });
+  await testing.submit({ type: 'ASSISTANT_HOST_UPDATE', host: 'codex' });
+  await testing.submit({ type: 'SETTINGS_UPDATE', analysis_mode: 'agent_assisted' });
+  const jobId = '11111111-2222-4333-8444-555555555555';
+  const started = testing.startAssistantJob({ jobId, requirements: '找桌下理线用品', platformSelection: [{ platform: 'taobao', market: 'CN' }] });
+  if (!started.ok) return { pass: false, evidence: started.message };
+  const initial = started.data.phase;
+  let timer;
+  try {
+    await Promise.race([generating, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('任务未进入生成阶段')), 1000); })]);
+    const working = testing.assistantJob(jobId).data.phase;
+    disconnect();
+    const retrying = testing.assistantJob(jobId).data.phase;
+    const cancelled = testing.cancelAssistantJob(jobId);
+    return { pass: initial === 'checking' && working === 'generating' && retrying === 'reconnecting' && cancelled.data.state === 'cancelled' };
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
 /* ---------- 汇总 ---------- */
 
 const tally = (s) => out.filter((r) => r.status === s).length;

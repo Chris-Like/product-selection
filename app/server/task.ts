@@ -15,7 +15,7 @@ import { createRecoveryService } from '../core/service/recovery.service.ts';
 import { createAnalysisService, guidedRecommendationView, localAssistantGuidance, needsLocalDraftRepair, recommendationsFromQueries } from '../core/service/analysis.service.ts';
 import { createProviderResearch, providerReportInput } from '../core/service/provider-research.ts';
 import { createAssistantHost } from './assistant-host.ts';
-import { generateCodexSelection } from './codex-selection.ts';
+import { CODEX_SELECTION_TIMEOUT_MS, codexFailureReason, generateCodexSelection } from './codex-selection.ts';
 import { createTaobaoAlliance } from './taobao-alliance.ts';
 import { retailCsvItems } from '../core/service/retail-csv.ts';
 import { previewRetailWorkbook } from '../core/service/retail-xlsx.ts';
@@ -70,6 +70,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   const assistantJobs = new Map();
   let activeAssistantJob;
   let activeAssistantController;
+  let assistantConnectionProbe;
   const captureCommands = new Set(['CAPTURE_RUN', 'ASSISTANT_CAPTURE', 'WORKBENCH_CAPTURE']);
   let activeCapture;
   const platformQueries = new Map();
@@ -160,7 +161,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     return { ...status, batchId, results: sites, stored };
   }
 
-  async function generateAssistantPlan(text, overrides, purpose, signal, markSaving, platformSelection: PlatformSelection[]) {
+  async function generateAssistantPlan(text, overrides, purpose, signal, updatePhase, platformSelection: PlatformSelection[]) {
     if (await services.analysis.getMode() !== 'agent_assisted') {
       return err('PERMISSION_DENIED', '请在基础配置中开启 Agent 协作。', '开启后回到助手点击下一步');
     }
@@ -178,30 +179,34 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     const context = selectionContext(profile.data, overrides, text);
     let timer;
     let guidance;
-    let localFallback = false;
+    let localFallbackReason = '';
+    let networkIssue = false;
+    const timeout = new Error('Codex timeout');
     try {
+      updatePhase('generating');
       guidance = await Promise.race([
-        generateSelection(text, { signal: AbortSignal.any([controller.signal, signal]), selectionContext: context, purpose }),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Codex timeout')), 12_000); }),
+        generateSelection(text, { signal: AbortSignal.any([controller.signal, signal]), selectionContext: context, purpose,
+          onNetworkIssue: () => { networkIssue = true; updatePhase('reconnecting'); } }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(timeout), CODEX_SELECTION_TIMEOUT_MS); }),
         new Promise((_, reject) => {
           onCancel = () => reject(new Error('cancelled'));
           signal.addEventListener('abort', onCancel, { once: true });
         }),
       ]);
-    } catch {
+    } catch (error) {
       if (signal.aborted) return err('STALE_WRITE', '已取消生成', '可以修改需求后重试');
       controller.abort();
       guidance = localAssistantGuidance(text, context);
-      localFallback = true;
+      localFallbackReason = error === timeout && networkIssue ? 'network' : codexFailureReason(error, error === timeout);
       if (!guidance.queries.length && purpose === 'buy') return err('STORAGE_FAILED', '暂未识别到商品名，请补充具体商品后重试。', '例如：20 元以内的 A5 笔记本');
     } finally {
       clearTimeout(timer);
       if (onCancel) signal.removeEventListener('abort', onCancel);
     }
     if (signal.aborted) return err('STALE_WRITE', '已取消生成', '可以修改需求后重试');
-    markSaving();
+    updatePhase(localFallbackReason ? 'saving_local' : 'saving');
     const suggestions = guidance.preference_suggestion;
-    if (!localFallback && typeof suggestions?.evidence === 'string' && suggestions.evidence.trim().length >= 4 &&
+    if (!localFallbackReason && typeof suggestions?.evidence === 'string' && suggestions.evidence.trim().length >= 4 &&
       text.includes(suggestions.evidence.trim())) {
       await submit({ type: 'SELECTION_PROFILE_UPDATE', action: 'suggest', expectedVersion: profile.data.version,
         text: suggestions.text, kind: suggestions.kind, evidence: suggestions.evidence });
@@ -212,11 +217,12 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
         [row?.name, row?.reason, row?.check].every((value) => typeof value === 'string' && value.trim()) &&
         !conflictsWithSelection(row.name, context)),
     };
-    if (!localFallback && !guidance.recommendations?.length) {
+    if (!localFallbackReason && !guidance.recommendations?.length) {
       const local = localAssistantGuidance(text, context);
       if (local.recommendations.length) {
         guidance = local;
-        localFallback = true;
+        localFallbackReason = 'no_recommendations';
+        updatePhase('saving_local');
       } else {
         guidance.recommendations = recommendationsFromQueries(guidance.queries);
       }
@@ -227,8 +233,9 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     const started = await services.analysis.startAgentResearch({ taskType: guidance.taskType }, context);
     if (!started.ok) return started;
     const sessionId = started.data.session.session_id;
-    const staged = await submit({ type: 'GUIDED_PLAN_STAGE', sessionId, expectedVersion: started.data.session.version, localFallback,
-      guidance: { ...guidance, type: 'guided_plan' }, platformSelection });
+    const staged = await submit({ type: 'GUIDED_PLAN_STAGE', sessionId, expectedVersion: started.data.session.version,
+      localFallback: Boolean(localFallbackReason), localFallbackReason,
+      guidance: { ...guidance, type: 'guided_plan' }, platformSelection, purpose });
     if (!staged.ok) return staged;
     return submit({ type: 'GUIDED_PLAN_UPDATE', sessionId, expectedVersion: staged.data.session.version, action: 'preview' });
   }
@@ -248,7 +255,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     if (existing) return ok(existing);
     if (activeAssistantJob) return err('STALE_WRITE', '已有选品建议正在生成', '等待当前任务结束或取消后重试');
 
-    const job = { id: input.jobId, requirements: text, state: 'running' };
+    const job = { id: input.jobId, requirements: text, state: 'running', phase: 'checking' };
     assistantJobs.set(job.id, job);
     activeAssistantJob = job;
     const controller = new AbortController();
@@ -257,7 +264,10 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     const purpose = ['buy', 'sell', 'source'].includes(input.purpose) ? input.purpose
       : /找货源|供应商|进货|拿货/u.test(text) ? 'source'
         : /想卖|选品机会|销售机会|做.{0,30}(?:市[场場]|美国站|TikTok|电商|生意)|想做.{0,10}(?:TikTok|亚马逊|Ozon)/iu.test(text) ? 'sell' : 'buy';
-    void generateAssistantPlan(text, input.selectionOverrides, purpose, controller.signal, () => { job.saving = true; }, platformSelection).then((result) => {
+    void generateAssistantPlan(text, input.selectionOverrides, purpose, controller.signal, (phase) => {
+      if (job.state !== 'running') return;
+      job.phase = phase;
+    }, platformSelection).then((result) => {
       if (job.state === 'cancelled') return;
       if (result.ok) { job.state = 'done'; job.result = result.data; }
       else { job.state = 'failed'; job.message = result.message; }
@@ -600,7 +610,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     cancelAssistantJob: (id) => {
       const job = assistantJobs.get(id);
       if (!job) return err('STORAGE_FAILED', '找不到生成任务', '重新提交需求');
-    if (activeAssistantJob === job && job.state === 'running' && !job.saving) {
+      if (activeAssistantJob === job && job.state === 'running' && !['saving', 'saving_local'].includes(job.phase)) {
         job.state = 'cancelled';
         activeAssistantController.abort();
       }
@@ -696,6 +706,27 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       return ok(results);
     },
     assistantHost: host.status,
+    checkAssistantConnection: async () => {
+      const current = await host.status();
+      if (!current.ok) return current;
+      if (current.data.host === 'workbuddy') {
+        return ok({ host: 'workbuddy', state: current.data.mode, checked_at: new Date().toISOString() });
+      }
+      if (!assistantConnectionProbe) {
+        const signal = AbortSignal.timeout(CODEX_SELECTION_TIMEOUT_MS);
+        assistantConnectionProbe = (async () => {
+          let state = 'connected';
+          let networkIssue = false;
+          try {
+            await generateSelection('给一个 A5 笔记本的检索词和核对项，用于连接测试。', {
+              signal, onNetworkIssue: () => { networkIssue = true; },
+            });
+          } catch (error) { state = signal.aborted && networkIssue ? 'network' : codexFailureReason(error, signal.aborted); }
+          return ok({ host: 'codex', state, checked_at: new Date().toISOString() });
+        })().finally(() => { assistantConnectionProbe = undefined; });
+      }
+      return assistantConnectionProbe;
+    },
     fastMossStatus: host.fastMossStatus,
     startAssistantJob,
     assistantJob: (id) => ok(assistantJobs.get(id) || null),

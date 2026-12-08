@@ -215,7 +215,7 @@ function automaticAudit(candidates, prepareTarget, write) {
 }
 
 export async function renderChecklists(container, request, write, seed = {}) {
-  const status = el('p', { role: 'status', text: '正在读取核对清单…' });
+  const status = el('p', { role: 'status', 'data-checklists-loading': '', text: '正在读取核对清单…' });
   container.replaceChildren(status);
   try {
     const [records, reports, connection] = await Promise.all([
@@ -359,7 +359,7 @@ export async function renderChecklists(container, request, write, seed = {}) {
       } });
       const reportLink = record.report && el('a', {
         href: `/?report=${encodeURIComponent(record.report.id)}#${({ tiktok_shop: 'tiktok_shop', amazon: 'amazon', ozon: 'ozon' })[record.report.platform] || 'retail-research'}`,
-        text: '打开已关联报告',
+        target: '_blank', rel: 'noopener', text: '打开已关联报告',
       });
       const evidenceLabel = record.demand === 'target_market_signal'
         ? record.report?.sales_signal ? '目标站点供给及有口径的成交线索' : '目标站点供给线索'
@@ -404,7 +404,8 @@ export async function renderChecklists(container, request, write, seed = {}) {
             evidence.length > 0 && el('details', {}, [
               el('summary', { text: `查看引用的 ${evidence.length} 条观察` }),
               el('ul', {}, evidence.map(({ id, title }) => el('li', {}, [
-                el('a', { href: `/?${new URLSearchParams({ batch: batchId, observation: id })}#results`, text: title || '未获取标题' }),
+                el('a', { href: `/?${new URLSearchParams({ batch: batchId, observation: id })}#results`,
+                  target: '_blank', rel: 'noopener', text: title || '未获取标题' }),
               ]))),
             ]),
           ]);
@@ -509,7 +510,10 @@ export async function renderChecklists(container, request, write, seed = {}) {
     status.textContent = '';
     container.replaceChildren(history, editor, status);
     draw(seed.title ? seed : records[0] || {});
-  } catch (error) { status.textContent = error.message; }
+  } catch (error) {
+    status.removeAttribute('data-checklists-loading');
+    status.textContent = error.message;
+  }
 }
 
 export function counterexampleEditor(batchId, request, write) {

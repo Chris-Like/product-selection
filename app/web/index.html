@@ -93,6 +93,10 @@
           <select id="assistant-host" disabled><option value="codex">Codex</option><option value="workbuddy">WorkBuddy</option></select>
           <span id="assistant-host-status" class="footnote" role="status"></span>
         </div>
+        <div class="inline-actions">
+          <button id="check-assistant-connection" type="button" class="ghost" disabled>检测 AI 连接</button>
+          <span id="assistant-connection-status" class="footnote" role="status">尚未检测</span>
+        </div>
       </div>
       <section class="card" aria-labelledby="data-management-title">
         <h2 id="data-management-title">数据管理</h2>
@@ -120,6 +124,7 @@
         <ul id="todo-list" class="list"></ul>
       </section>
       <section id="tasks" data-workspace-view="tasks">
+        <section id="demand-brief" class="card" hidden aria-label="需求侧线索速览"></section>
       <section id="linked-task" class="card linked-task" aria-labelledby="linked-task-title" hidden>
         <h2 id="linked-task-title">助手选品任务</h2>
         <p id="linked-task-meta" class="hint"></p>

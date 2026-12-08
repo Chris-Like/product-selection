@@ -325,10 +325,18 @@ async function loadFacts(batchId) {
       ? '对照词未成功采集，本轮无法比较供给密度。' : primaryDone
         ? '对照词已完成采集，可查看各组搜索样本。' : '对照词已完成，但主词未成功采集，本轮无法比较供给密度。') }));
   }
-  if (facts.queries?.length) box.append(el('a', {
-    href: `/?${new URLSearchParams({ checklistBatch: batchId, direction: facts.queries[0].keyword || '本轮采集', platform: 'taobao' })}#checklists`,
-    text: '用本轮证据创建核对清单',
-  }));
+  if (facts.queries?.length) {
+    const title = facts.queries[0].keyword || '本轮采集';
+    box.append(el('a', {
+      href: `/?${new URLSearchParams({ checklistBatch: batchId, direction: title, platform: 'taobao' })}#checklists`,
+      text: '用本轮证据创建核对清单',
+      onclick: (event) => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        showWorkspace('checklists', true, { title, batch_id: batchId, platform: 'taobao' });
+      },
+    }));
+  }
   async function selectEvidence(query = null, budgetGroup = null, budgetLabel = '') {
     evidenceFilter = query || budgetGroup ? { batchId, queryId: query?.query_id, keyword: query?.keyword, budgetGroup, budgetLabel } : null;
     if (counterView) {
@@ -417,24 +425,45 @@ function resultUrl(batch) {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
+const demandVerdictLabels = {
+  weak_signal: '需求侧有弱线索（均为二手转述）',
+  insufficient: '线索不足，样本太少',
+  none: '未发现公开抱怨线索',
+};
+
+function renderDemandBrief(records) {
+  const brief = $('demand-brief');
+  const [record] = records;
+  brief.hidden = !record;
+  if (!record) {
+    brief.replaceChildren();
+    return;
+  }
+  brief.replaceChildren(
+    el('h2', { text: '需求侧线索 · 最新一轮' }),
+    el('p', { text: `${record.query} · ${demandVerdictLabels[record.verdict]}` }),
+    el('p', { class: 'footnote', text: `检索日期 ${record.as_of.slice(0, 10)} · 二手转述，非一手证据` }),
+    el('a', { href: '?demandSignal=latest#results', text: '查看全部线索' }),
+  );
+}
+
+let demandSignalsRequest = 0;
 async function loadDemandSignals() {
+  const request = ++demandSignalsRequest;
   const selected = new URLSearchParams(location.search).get('demandSignal');
   const panel = $('demand-signals');
   const content = $('demand-signals-content');
-  const response = await api('/api/demand-signals').catch(() => null);
-  const records = response?.data || [];
+  const response = await api('/api/demand-signals', { signal: AbortSignal.timeout(5000) }).catch(() => null);
+  if (request !== demandSignalsRequest) return;
+  const records = response?.ok ? response.data || [] : [];
+  renderDemandBrief(records);
   panel.hidden = !records.length && !selected;
   if (panel.hidden) return;
-  const descriptions = {
-    weak_signal: '需求侧有弱线索（均为二手转述）',
-    insufficient: '线索不足，样本太少',
-    none: '未发现公开抱怨线索',
-  };
   content.replaceChildren(el('p', { class: 'hint', text: '公开网页二手转述，非一手证据。' }),
     ...records.map((record) => {
       const group = (grade, label) => {
         const clues = record.clues.filter((clue) => clue.evidence_grade === grade);
-        return clues.length ? el('details', {}, [el('summary', { text: label }),
+        return clues.length ? el('details', { open: true }, [el('summary', { text: label }),
           el('ul', {}, clues.map((clue) => el('li', {}, [
             el('p', { text: clue.text }),
             el('p', { class: 'hint', text: clue.relay_note }),
@@ -443,13 +472,13 @@ async function loadDemandSignals() {
       };
       return el('article', { class: 'checklist-task-card', id: `demand-signal-${record.id}`, tabindex: '-1' }, [
         el('h4', { text: record.query }),
-        el('p', { text: `观察 · ${descriptions[record.verdict]}` }),
+        el('p', { text: `观察 · ${demandVerdictLabels[record.verdict]}` }),
         el('p', { class: 'hint', text: `检索日期 ${record.as_of.slice(0, 10)} · 已排除 ${record.excluded_count} 条导购` }),
         group('secondhand_relay', '二手转述与公开来源'), group('firsthand_unverified', '未核验一手（不计入线索判定）'),
         el('p', { class: 'hint', text: '缺口 · 仍需核对原始反馈和实际使用场景。' }),
       ]);
     }));
-  if (selected) {
+  if (selected && workspaceView === 'results') {
     panel.open = true;
     const record = selected === 'latest' ? content.querySelector('article') : $(`demand-signal-${selected}`);
     if (record) record.focus();
@@ -458,6 +487,7 @@ async function loadDemandSignals() {
   }
 }
 
+let mountedChecklistSeed: string | null = null;
 function showWorkspace(view, updateUrl = true, checklistSeed) {
   const isConfig = view === 'config';
   if (isConfig) void checkLinkFoxConnection();
@@ -470,13 +500,18 @@ function showWorkspace(view, updateUrl = true, checklistSeed) {
     if (url.href !== location.href) history.pushState(null, '', url);
   }
   $('workspace-title').textContent = workspaceTitles[view];
-  if (view === 'results') void loadDemandSignals();
+  if (view === 'results' || view === 'tasks') void loadDemandSignals();
   if (view === 'todos') void loadTodos();
   if (view === 'checklists') {
     const params = new URLSearchParams(location.search);
     const seed = { title: params.get('direction') || '', platform: params.get('platform') || '', batch_id: params.get('checklistBatch') || undefined,
       market: params.get('market') || '', fields: { gap: params.get('gap') || '', next_action: params.get('next') || '' } };
-    void renderChecklists($('decision-checklists'), projectData, projectData, checklistSeed || seed);
+    const urlSeed = seed.title ? JSON.stringify(seed) : null;
+    const container = $('decision-checklists');
+    if (checklistSeed || (urlSeed && urlSeed !== mountedChecklistSeed) || !container.querySelector('.checklist-editor, [data-checklists-loading]')) {
+      mountedChecklistSeed = urlSeed;
+      void renderChecklists(container, projectData, projectData, checklistSeed || seed);
+    }
   }
   if (view === 'profile') {
     const profileRequest = async (command) => {
@@ -567,8 +602,9 @@ function restoreWorkspace() {
   const view = params.get('view') === 'config' ? 'config'
     : Object.hasOwn(workspaceTitles, hash) ? hash
       : params.has('batch') ? 'results' : params.has('report') || hash === 'external-research' ? 'retail-research' : 'tasks';
-  currentScope = params.get('batch') || 'latest';
-  evidenceFilter = null;
+  const scope = params.get('batch') || 'latest';
+  if (scope !== currentScope) evidenceFilter = null;
+  currentScope = scope;
   showWorkspace(view, false);
 }
 
@@ -1272,12 +1308,45 @@ async function loadProviderReports(source, selectedReport) {
 }
 
 let savedAssistantHost = null;
+let assistantConnectionRequest = 0;
 function renderAssistantHost(config) {
+  assistantConnectionRequest += 1;
   savedAssistantHost = config;
   $('assistant-host').value = config.host;
   $('assistant-host-status').textContent = config.host === 'codex'
     ? '网页内生成建议使用本机已登录的 Codex CLI。'
     : 'WorkBuddy 可在宿主对话中使用。网页内生成建议请选择 Codex。';
+  $('check-assistant-connection').disabled = false;
+  $('assistant-connection-status').textContent = '尚未检测';
+}
+
+async function checkAssistantConnection() {
+  const request = ++assistantConnectionRequest;
+  const button = $('check-assistant-connection');
+  const status = $('assistant-connection-status');
+  const host = savedAssistantHost?.host;
+  button.disabled = true;
+  status.textContent = host === 'codex' ? '正在发送一条测试请求，最多等待 45 秒…' : '正在检查 WorkBuddy 对话入口…';
+  const labels = {
+    connected: 'Codex 已连接，可生成选品建议。',
+    cli: '无法启动 Codex CLI，请检查安装或可执行文件路径。',
+    login: 'Codex 登录校验失败，请重新登录 CLI 后检测。',
+    network: '无法连接 Codex 服务，请检查网络后重试。',
+    timeout: 'Codex 45 秒内未返回测试结果，可稍后重试。',
+    unavailable: 'Codex 未能返回可用结果，请检查 CLI 后重试。',
+    prefill: 'WorkBuddy 对话跳转配置可用，模型连接需在 WorkBuddy 对话中确认。',
+    manual: 'WorkBuddy 可通过宿主对话手动使用，当前未配置对话跳转。',
+  };
+  try {
+    const result = await api('/api/assistant-host/check', { method: 'POST', signal: AbortSignal.timeout(50_000) });
+    if (request !== assistantConnectionRequest) return;
+    if (!result.ok) throw new Error('连接检测失败');
+    status.textContent = `${labels[result.data.state] || '连接状态未能确认。'} · ${fmtTime(result.data.checked_at)}`;
+  } catch {
+    if (request === assistantConnectionRequest) status.textContent = '暂时无法完成检测，请稍后重试。';
+  } finally {
+    if (request === assistantConnectionRequest) button.disabled = false;
+  }
 }
 
 const directMarkets = {
@@ -1377,6 +1446,7 @@ function bind() {
       $('assistant-host-status').textContent = '未能保存选择，请刷新重试。';
     } finally { select.disabled = false; }
   });
+  $('check-assistant-connection').addEventListener('click', checkAssistantConnection);
   for (const link of document.querySelectorAll('[data-workspace-link]')) {
     link.addEventListener('click', (event) => {
       if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;

@@ -209,6 +209,32 @@ test('需求卡先预览再确认，修改后的搜索词成为执行计划', as
   assert.equal(new URL(confirmed.data.plan.units[0].entry_url).searchParams.get('q'), '床边挂篮，免打孔');
 });
 
+test('Codex 可在同一草案回写建议，保留预算、平台、目的和本轮偏好', async () => {
+  const s = make();
+  await s.setMode('agent_assisted');
+  const { data: { session } } = await s.startAgentResearch({ taskType: 'opportunity_discovery' });
+  const sessionId = session.session_id;
+  const guidance = { type: 'guided_plan', requirements: '原始需求', queries: ['桌面理线'], max_price: 30 };
+  await s.applyAgentGuidance({ sessionId, expectedVersion: 1, guidance, localFallback: true, purpose: 'sell',
+    platformSelection: [{ platform: '1688', market: 'CN' }] });
+  const before = (await s.updateGuidedPlan({ sessionId, expectedVersion: 2, action: 'preview' })).data;
+  const replaced = await s.applyAgentGuidance({ sessionId, expectedVersion: before.session.version,
+    guidance: { ...guidance, requirements: '改写的需求', max_price: 99, queries: ['桌下理线盒'],
+      recommendations: [{ name: '桌下理线盒', reason: '适合整理电线', check: '观察桌下净空' }] } });
+  assert.equal(replaced.ok, true);
+  const { data: after } = await s.updateGuidedPlan({ sessionId, expectedVersion: replaced.data.session.version, action: 'preview' });
+  assert.equal(after.session.session_id, sessionId);
+  assert.deepEqual(after.session.selection_context, before.session.selection_context);
+  assert.deepEqual(after.draft.guided_platforms, before.draft.guided_platforms);
+  assert.equal(after.draft.requirements, '原始需求');
+  assert.equal(after.draft.max_price, 30);
+  assert.equal(after.draft.purpose, 'sell');
+  assert.equal(after.draft.source, 'host_llm');
+  assert.equal(after.draft.local_fallback, undefined);
+  assert.equal(after.draft.recommendations[0].name, '桌下理线盒');
+  assert.equal(after.plan, null);
+});
+
 test('找机会的对照词可清空，重新读取草案和确认时均不会补回', async () => {
   const s = make();
   await s.setMode('agent_assisted');

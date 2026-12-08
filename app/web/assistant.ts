@@ -2,6 +2,7 @@ import { el, clearNode, renderSupplyFacts } from './lib/render.js';
 import { selectionOverrides } from './lib/selection-profile.js';
 import { confirmRemoval } from './lib/confirm-removal.js';
 import { platformPicker, platformCards, platforms } from './lib/assistant-platforms.js';
+import { codexLaunchUrl } from './lib/provider-launch.js';
 
 const step = document.querySelector('#guide-step');
 const stages = document.querySelector('#guide-stages');
@@ -151,6 +152,47 @@ function showStage(current, title) {
   step.textContent = title;
 }
 
+function codexFallback(session) {
+  const status = el('p', { role: 'status', class: 'hint' });
+  const open = el('a', { class: 'host-launch', text: '去 Codex 对话继续', hidden: true });
+  const id = session.session_id;
+  const sessionEndpoint = `/api/assistant-guide/${encodeURIComponent(id)}`;
+  const prompt = `使用 auto-pick-studio Skill 的「从本机草案继续」流程继续选品。session_id=${JSON.stringify(id)}。请读取本轮需求、预算、平台、目的和偏好，在同一会话写回 AI 建议，并给我回到助手的链接。先等我确认，别开始采集。`;
+  function applyReturn(current) {
+    if (!block.isConnected) return true;
+    if (current.session.version <= session.version || current.session.state !== 'plan_draft' || current.draft?.local_fallback) return false;
+    render(current);
+    step.focus();
+    return true;
+  }
+  const check = action('检查 Codex 回传', async () => {
+    if (!applyReturn(await request(sessionEndpoint))) status.textContent = '建议尚未写回。可以继续使用当前草案。';
+  }, status);
+  check.classList.add('ghost');
+  check.hidden = true;
+  const block = el('div', {}, [el('div', { class: 'inline-actions' }, [open, check]), status]);
+  void request('/api/assistant-host').then((config) => {
+    if (config.host !== 'codex' || !config.workspace) return;
+    open.href = codexLaunchUrl(config, prompt);
+    open.hidden = check.hidden = false;
+  }).catch(() => {});
+  let stopWaiting;
+  open.addEventListener('click', () => {
+    stopWaiting?.();
+    status.textContent = '请在 Codex 对话发送已填好的消息。建议写回后，本页会自动更新。';
+    const deadline = Date.now() + 5 * 60_000;
+    stopWaiting = watchCapture((current) => {
+      if (!block.isConnected || Date.now() >= deadline) {
+        stopWaiting();
+        if (block.isConnected) status.textContent = '自动等待已结束，可点击「检查 Codex 回传」。';
+        return;
+      }
+      if (applyReturn(current)) stopWaiting();
+    }, sessionEndpoint);
+  });
+  return block;
+}
+
 function captureProgress(run, queryCount) {
   const completed = (run?.sites || []).filter((item) => !['pending', 'running'].includes(item.status)).length;
   const total = run?.plan_units?.length || queryCount;
@@ -159,14 +201,14 @@ function captureProgress(run, queryCount) {
     : '正在准备采集…';
 }
 
-function watchCapture(onUpdate) {
+function watchCapture(onUpdate, url = endpoint) {
   let stopped = false;
   let timer;
   async function poll() {
     try {
       if (document.visibilityState === 'visible') {
-        const payload = await request(endpoint);
-        if (!stopped) onUpdate(payload);
+        const payload = await request(url);
+        if (!stopped) await onUpdate(payload);
       }
     } catch {
       // 保留最近一次状态，等待本机服务恢复连接。
@@ -412,8 +454,18 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
   const hasControl = includeTaobao && session.task_type === 'opportunity_discovery';
   const control = el('input', { type: 'text', maxlength: 80, value: draft.control_query || '' });
   if (draft.local_fallback) {
+    const reasons = {
+      timeout: 'Codex 在 45 秒内未返回建议。',
+      cli: '选品台无法启动本机 Codex CLI。请检查安装或可执行文件路径。',
+      login: 'Codex 登录校验失败。请重新登录 Codex CLI 后再试。',
+      network: '选品台无法连接 Codex 服务。请检查网络后再试。',
+      unavailable: 'Codex 未能返回可用的选品建议。',
+      no_recommendations: 'Codex 返回的结果中没有可用的商品方向。',
+    };
+    const reason = reasons[draft.local_fallback_reason];
     panel.append(el('p', { class: 'guide-outcome', dataset: { state: 'partial' },
-      text: '以下是本机草案。自定义指令和语义偏好尚未由 AI 应用，请先核对并调整搜索词。' }));
+      text: `${reason || ''}以下是本机草案。自定义指令和语义偏好尚未由 AI 应用，请先核对并调整搜索词。` }));
+    panel.append(codexFallback(session));
   } else if (draft.recommendations_local) {
     panel.append(el('p', { class: 'hint', text: '下方商品方向由本机按需求整理，实际规格和退货情况待核对。' }));
   }
@@ -574,6 +626,8 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
 
 function renderIntake(target, initialRequirements, initialPlatforms) {
   const status = el('p', { class: 'hint assistant-intake-status', role: 'status' });
+  const progressLabel = el('span', { role: 'status' });
+  const progressBox = el('div', { class: 'guide-outcome', dataset: { state: 'running' }, hidden: true }, [progressLabel]);
   const goal = el('textarea', { id: 'assistant-intake', rows: 4, maxlength: 500,
     placeholder: '例如：我想买 20 元以内的文具，优先考虑笔记本和中性笔。' });
   const key = draftKey();
@@ -615,6 +669,20 @@ function renderIntake(target, initialRequirements, initialPlatforms) {
   }, status);
   cancel.classList.add('ghost');
   cancel.hidden = true;
+  progressBox.append(cancel);
+  const generationPhases = {
+    checking: '正在核对需求、所选平台和本轮偏好…',
+    generating: 'Codex 正在生成选品建议，可继续等待或取消。',
+    reconnecting: 'Codex 的生成连接中断，正在等待重新连接，可取消。',
+    saving: '正在保存建议，马上可以核对商品方向和搜索词。',
+    saving_local: '正在保存本机草案。打开后可查看降级原因并调整搜索词。',
+  };
+  function renderGenerationProgress(job) {
+    const phase = job?.phase;
+    const label = generationPhases[phase] || '正在读取生成进度…';
+    if (progressLabel.textContent !== label) progressLabel.textContent = label;
+    cancel.hidden = !job || phase === 'saving' || phase === 'saving_local';
+  }
   const next = action('下一步：生成选品建议', async () => {
     const requirements = goal.value.trim();
     if (!requirements) {
@@ -630,11 +698,14 @@ function renderIntake(target, initialRequirements, initialPlatforms) {
       showStage(2, '正在生成选品建议');
       step.focus();
     }
-    status.textContent = '正在等待 Codex 生成建议。若未及时返回，将先展示可编辑的本机草案。';
+    status.textContent = '';
+    progressBox.hidden = false;
+    renderGenerationProgress({ phase: 'checking' });
+    cancel.hidden = true;
     goal.readOnly = true;
     picker.disable(true);
     generation = new AbortController();
-    const signal = AbortSignal.any([generation.signal, AbortSignal.timeout(35_000)]);
+    const signal = AbortSignal.any([generation.signal, AbortSignal.timeout(60_000)]);
     try {
       if (!stored?.id) save({ id: crypto.randomUUID(), requirements });
       let job = stored.started ? null : await request('/api/assistant-guide', {
@@ -646,20 +717,18 @@ function renderIntake(target, initialRequirements, initialPlatforms) {
         save({ id: job.id, requirements: job.requirements, started: true });
       }
       const progressUrl = `/api/assistant-guide?job=${encodeURIComponent(stored.id)}`;
-      cancel.hidden = false;
-      let polls = 0;
+      renderGenerationProgress(job);
       while (!job || job.state === 'running') {
         if (job || document.visibilityState !== 'visible') await new Promise((resolve) => setTimeout(resolve, 1500));
         signal.throwIfAborted();
         if (document.visibilityState !== 'visible') continue;
         job = await request(progressUrl, undefined, signal);
-        polls += 1;
-        if (job?.state === 'running' && polls === 5) status.textContent = '仍在生成建议，正在检查是否需要使用本机草案。';
         if (!job) {
           const message = '本机服务已重启或任务已过期。需求已保留，可以重新生成。';
           save({ requirements: goal.value, message });
           throw new Error(message);
         }
+        if (job.state === 'running') renderGenerationProgress(job);
       }
       if (job.state === 'cancelled') {
         save({ requirements: goal.value });
@@ -696,17 +765,18 @@ function renderIntake(target, initialRequirements, initialPlatforms) {
       }
       throw error;
     } finally {
+      progressBox.hidden = true;
       cancel.hidden = true;
       generation = null;
       goal.readOnly = false;
       picker.disable(false);
     }
   }, status);
-  const controls = el('div', { class: 'inline-actions' }, [next, cancel, el('a', { href: configUrl(), target: '_blank', rel: 'noopener', text: 'AI 配置' })]);
+  const controls = el('div', { class: 'inline-actions' }, [next, el('a', { href: configUrl(), target: '_blank', rel: 'noopener', text: 'AI 配置' })]);
   if (stored?.resultSession) {
     controls.append(el('a', { href: `/assistant.html?session=${encodeURIComponent(stored.resultSession)}`, text: '查看上次生成的建议' }));
   }
-  target.append(el('label', { for: 'assistant-intake', text: target === panel ? '这次的选品需求' : '下一个商品的需求' }),
+  target.append(progressBox, el('label', { for: 'assistant-intake', text: target === panel ? '这次的选品需求' : '下一个商品的需求' }),
     goal, picker.element, el('label', {}, ['选品目的（可选）', purpose]), selectionSettings, controls, status,
     el('p', { class: 'hint' }, [el('a', { href: '/#retail-research', text: '已有搜索词？直接查国内商品' })]));
   if (stored?.id && picker.value().length) next.click();

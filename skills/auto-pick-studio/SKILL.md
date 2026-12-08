@@ -1,6 +1,6 @@
 ---
 name: auto-pick-studio
-description: 个人自用选品台。启动本机页面、维护采集站点与登录授权（不录密码）、触发一次 Playwright 自动采集、查看结果与状态；也可在对话中逐问引导找机会、验证方向、跟踪候选。用户要求配置网站/账户、点采集、看选品结果、查采集进度或由 AI 协助选品时使用。
+description: 个人自用选品台。启动本机页面、维护采集站点与登录授权（不录密码）、触发一次 Playwright 自动采集、查看结果与状态；也可在对话中逐问引导找机会、验证方向、跟踪候选。用户要求配置网站/账户、点采集、看选品结果、查采集进度、由 AI 协助选品，或问「有没有人吐槽」「这个品有没有需求」「大家怎么抱怨」时使用。
 ---
 
 # 选品台（auto-pick-studio）
@@ -26,7 +26,15 @@ description: 个人自用选品台。启动本机页面、维护采集站点与�
 
 ## 对话工作流（Codex / WorkBuddy）
 
-用户明确说「搜这个方向有没有人抱怨」时，按 [需求侧线索入口](references/analysis-playbook.md#需求侧线索入口) 搜索公开网页并回传本机，在对话中只给观察与缺口。
+### 从本机草案继续
+
+收到带 `session_id` 的继续请求，先运行 `node --import tsx skills/auto-pick-studio/scripts/guide.ts session <sessionId>`。使用回传的 `draft.requirements`、`draft.max_price`、`draft.guided_platforms`、`draft.purpose` 和 `session.selection_context` 生成可核对的建议。已有会话用于原页回写。
+
+将 `requirements`（原需求）、`queries`、`recommendations`（每项 `name`、`reason`、`check`）、`max_price`、`signal_watch`、`falsifier`、`selection_summary` 写入临时 JSON。运行 `node --import tsx skills/auto-pick-studio/scripts/guide.ts stage-json <sessionId> <当前版本> <JSON 文件>`，再用返回的新版本运行 `node --import tsx skills/auto-pick-studio/scripts/guide.ts preview <sessionId> <新版本>`。对话中给出返回的 `assistant_url`。用户确认后才开始采集。
+
+### 开始新任务
+
+用户在对话里明确说「搜这个方向有没有人抱怨」，或问「有没有人吐槽」「这个品有没有需求」「大家怎么抱怨」时，按 [需求侧线索入口](references/analysis-playbook.md#需求侧线索入口) 搜索公开网页并回传本机，在对话中只给观察与缺口。
 
 从智能选品助手发来「开始一个新的选品任务」时，每次都创建独立会话。先给出选品建议和「打开需求卡」链接，等用户在网页点击「开始采集」，或在对话里明确授权采集。
 
