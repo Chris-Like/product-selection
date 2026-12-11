@@ -263,14 +263,22 @@
 
         <!-- B：钉住某一轮做同屏对照。只读快照，不参与筛选勾选、不改数据。 -->
         <section id="pinned-card" class="pinned-card" aria-label="钉住轮次对照" hidden></section>
+        <!-- 独立商品对照视图：钉住轮与当前轮并排，按指纹对齐看品差；只读、不评分、不隐藏。 -->
+        <section id="compare-view" class="compare-view" aria-label="两轮商品对照视图" hidden></section>
 
         <div class="run-strip" id="run-strip">
-          <button id="scope-latest" class="scope active" type="button">本轮 · <span id="latest-count">0</span> 条</button>
-          <button id="scope-all" class="scope ghost" type="button">全部累计 · <span id="all-count">0</span> 条</button>
-          <label class="scope-picker">历史轮次
-            <select id="scope-select" aria-label="切换历史轮次"><option value="">选择轮次</option></select>
-          </label>
-          <button id="btn-pin" class="ghost" type="button" aria-pressed="false" title="钉住当前轮，切到别的轮次即可同屏对照；刷新页面后自动恢复">钉住本轮对照</button>
+          <div class="run-group view-group" role="group" aria-label="查看范围">
+            <span class="run-group-label">查看范围</span>
+            <button id="scope-latest" class="scope active" type="button">本轮 · <span id="latest-count">0</span> 条</button>
+            <button id="scope-all" class="scope ghost" type="button">全部累计 · <span id="all-count">0</span> 条</button>
+            <label class="scope-picker"><span>历史轮次</span>
+              <select id="scope-select" aria-label="切换历史轮次"><option value="">选择轮次</option></select>
+            </label>
+          </div>
+          <div class="run-group compare-group" role="group" aria-label="对照操作">
+            <span class="run-group-label">对照操作</span>
+            <button id="btn-pin" class="ghost" type="button" aria-pressed="false" title="钉住当前轮，切到别的轮次即可同屏对照；刷新页面后自动恢复">钉住本轮对照</button>
+          </div>
           <span id="scope-note" class="footnote"></span>
         </div>
         <div id="run-outcome" class="plan-summary" role="status"></div>

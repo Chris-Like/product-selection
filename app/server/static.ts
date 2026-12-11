@@ -47,7 +47,9 @@ export async function serveStatic(webDir, pathname, res) {
     if (!Object.hasOwn(MIME, extension)) throw new Error('Unsupported file extension');
     const buf = pathname === '/vendor/echarts.min.js' ? await fs.readFile(chartBundle)
       : extension === '.js' ? await browserModule(target.slice(0, -3) + '.ts') : await fs.readFile(target);
+    // 本机自用工具：静态资源禁用浏览器缓存，改完前端普通刷新即生效，避免旧 JS 导致功能「看不到」。
     res.writeHead(200, { 'content-type': MIME[extension] || 'application/octet-stream',
+      'cache-control': 'no-store, max-age=0',
       ...(extension === '.html' && { 'content-security-policy': pagePolicy }) });
     res.end(buf);
   } catch {

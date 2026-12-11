@@ -55,12 +55,15 @@ function restorePinnedState() {
   try {
     const p = JSON.parse(localStorage.getItem(PIN_STORAGE_KEY) || 'null');
     if (!p || typeof p.batch !== 'string' || typeof p.total !== 'number') return null;
-    // 兼容旧快照（无 asOf）：留空即可，卡上据有无时刻决定是否显示，不阻断恢复。
-    return { ...p, asOf: typeof p.asOf === 'string' ? p.asOf : null, queries: Array.isArray(p.queries) ? p.queries : [] };
+    // 兼容旧快照（无 asOf / 无 items）：留空即可，卡上据有无决定是否显示，不阻断恢复。
+    return { ...p, asOf: typeof p.asOf === 'string' ? p.asOf : null,
+      queries: Array.isArray(p.queries) ? p.queries : [],
+      items: Array.isArray(p.items) ? p.items : [] };
   } catch { return null; }
 }
 let pinnedSnapshot = restorePinnedState();
-let pinExpanded = false; // 切回钉住的同一轮时是否展开卡；刷新后默认收起，点「展开对照」才展开
+// 对照只有两个状态：钉住哪一轮（pinnedSnapshot，落 localStorage）+ 当前查看范围（currentScope）。
+// 轮次切换统一走顶部历史轮次下拉；对照表折叠是纯 UI 态（#compare-view.dataset.compareOpen），刷新默认展开。
 let factsCache = null;
 let factsCacheBatch = null;
 let resultPage = 1;
@@ -421,13 +424,26 @@ function pinCurrentRound() {
   const queries = factsCacheBatch === realBatch
     ? (factsCache?.queries || []).map((q) => ({ keyword: q.keyword || '默认入口', count: q.raw_observation_count || 0, role: q.role }))
     : [];
+  // 商品级对照明细：从已加载的 resultRows 精简，不新发请求、不编造字段。
+  // 指纹是 item_id|标题归一化 的确定性哈希，跨轮稳定可比；无指纹行带 nofp: 前缀，只在本轮内部唯一，不会误配到别的轮。
+  const items = resultRows.map((r) => {
+    const s = r.snapshot || {};
+    return {
+      fp: r.fingerprintId || `nofp:${s.snapshot_id}`,
+      title: s.title || '',
+      price: s.price ?? null,
+      spec: s.spec ?? null,
+      specUsable: fieldUsable(s, 'spec'),
+      shop: s.shop_name || s.shop || '',
+      site: snapshotSite(s) || '',
+    };
+  });
   // 记真实 batchId：切回同一真实轮（无论用 latest 还是历史项进入）都应视作同一轮、隐藏对照卡。
-  pinnedSnapshot = { label, scope: scopeWas, batch: realBatch, ...metrics, queries, asOf: new Date().toISOString() };
-  pinExpanded = true; // 刚钉住就展示卡内容，让用户看清钉住的是什么
+  pinnedSnapshot = { label, scope: scopeWas, batch: realBatch, ...metrics, queries, items, asOf: new Date().toISOString() };
   savePinnedState();
   renderPinnedCard();
   syncPinButton();
-  toast('已钉住本轮。现在切换到其他轮次，即可同屏对照；刷新页面后也会自动恢复。');
+  toast('已钉住本轮。用上方「历史轮次」切到别的轮次，即可同屏对照；刷新后也会自动恢复。');
 }
 /** "本轮"对应的真实 batchId，用于判断 factsCache 是否属于当前本轮。 */
 function latestBatchId() {
@@ -439,40 +455,181 @@ function syncPinButton() {
 }
 function unpinRound() {
   pinnedSnapshot = null;
-  pinExpanded = false;
   savePinnedState();
   renderPinnedCard();
   syncPinButton();
 }
+/**
+ * 商品级对照：把钉住轮的精简明细与当前 row 按指纹对齐，产出四类差异。
+ * 纯前端计算，不新发请求、不评分、不隐藏行；差异优先排序只作查看顺序，不代表重要性。
+ * 对齐键 fp 为 item_id|标题归一化 哈希；nofp: 前缀是快照内唯一键，跨轮不会误配，只落「仅某轮」。
+ */
+function buildCompare(pinnedItems, currentRows) {
+  const keyOf = (r) => r.fingerprintId || `nofp:${r.snapshot?.snapshot_id}`;
+  const a = new Map();
+  for (const it of pinnedItems || []) if (it && it.fp) a.set(it.fp, it);
+  const b = new Map();
+  for (const r of currentRows || []) {
+    const k = keyOf(r); const s = r.snapshot || {};
+    b.set(k, { fp: k, title: s.title || '', price: s.price ?? null, spec: s.spec ?? null,
+      specUsable: fieldUsable(s, 'spec'), shop: s.shop_name || s.shop || '', site: snapshotSite(s) || '' });
+  }
+  const priceText = (v) => (v == null || v === '' ? null : String(v));
+  const rows = [];
+  for (const [k, ai] of a) {
+    const bi = b.get(k);
+    if (!bi) rows.push({ key: k, a: ai, b: null, kind: 'onlyA' });
+    else {
+      const pa = priceText(ai.price), pb = priceText(bi.price);
+      rows.push({ key: k, a: ai, b: bi, kind: (pa !== pb) ? 'price' : 'same' });
+    }
+  }
+  for (const [k, bi] of b) if (!a.has(k)) rows.push({ key: k, a: null, b: bi, kind: 'onlyB' });
+  const rank = { onlyA: 0, onlyB: 1, price: 2, same: 3 };
+  rows.sort((x, y) => (rank[x.kind] - rank[y.kind])
+    || String((x.a || x.b).title).localeCompare(String((y.a || y.b).title), 'zh-CN'));
+  return rows;
+}
+
+/**
+ * 独立商品对照视图（对齐设计示例 07 的结构）：标题栏 + 口径条 + 两张轮次来源卡 + 差异筛选 + 四列表 + 图例。
+ * 数据全部来自已加载的真实样本与快照；差异标签带真实轮次编号；保留「展示价不同」第五类（真实差异，不删）。
+ * 不评分、不隐藏行、缺口显示「—」不填 0、筛选只改查看范围。
+ * 折叠用原生 details：只有标题一个开合入口，不再有「收起/展开/取消钉住」多个按钮。
+ */
+function renderCompareView(p) {
+  const view = $('compare-view');
+  // 空轮（0 条，如降级轮）：对照照常显示，当前轮那列如实显示「此轮无此品」，不整体隐藏——
+  // 否则点「本轮」会让对照莫名消失、用户卡在真空态。仅当钉住轮自身无明细时才不渲染。
+  if (!Array.isArray(p.items) || !p.items.length) { view.hidden = true; clearNode(view); return; }
+  const currentEmpty = resultRows.length === 0;
+  const cmp = buildCompare(p.items, resultRows);
+  const counts = { all: cmp.length, onlyA: 0, onlyB: 0, price: 0, same: 0 };
+  for (const r of cmp) counts[r.kind] += 1;
+  const filter = view.dataset.compareFilter || 'all';
+  const KIND_LABEL = { onlyA: `仅${p.label}`, onlyB: `仅${scopeLabel()}`, price: '展示价不同', same: '两轮都有' };
+  const KIND_CLS = { onlyA: 'a', onlyB: 'b', price: 'price', same: 'both' };
+  const KIND_NOTE = { onlyA: '钉住轮独有', onlyB: '当前轮独有', price: '', same: '价格一致' };
+
+  // 原生 details 折叠：整块对照表只有标题一个开合入口；「取消钉住」统一在顶部按钮，这里不再重复。
+  const wasOpen = view.dataset.compareOpen !== '0';
+  const fold = el('details', { class: 'cv-fold', open: wasOpen });
+  fold.addEventListener('toggle', () => { view.dataset.compareOpen = fold.open ? '1' : '0'; });
+  const head = el('summary', { class: 'cv-fold-summary' }, [
+    el('span', { class: 'cv-title' }, [
+      '对照视图 ', el('span', { class: 'cv-vs', text: '·' }), ` ${p.label} `,
+      el('span', { class: 'cv-vs', text: '↔' }), ` ${scopeLabel()}`,
+    ]),
+  ]);
+  const notice = el('p', { class: 'cv-notice' }, [
+    el('b', { text: '仅作两轮差异观察，不描述趋势。' }),
+    currentEmpty
+      ? `当前轮暂无商品（0 条），下方全部是钉住轮的商品、当前轮那一列显示「—」；这是采集结果，不代表商品下架。展示价是页面展示价，不是报价或到手成本。`
+      : `展示价是页面展示价，不是报价或到手成本。全部 ${counts.all} 个指纹都列在下方，未隐藏任何行；缺失字段显示「—」，不填 0。`,
+  ]);
+
+  // 两张并排轮次来源卡：钉住轮（快照时刻 + 检索词）、当前轮（检索词）。未知则留空，不编造。
+  // 两张卡都是纯展示，不再可点、不再跳转；看某一轮统一走顶部「历史轮次」下拉。
+  const qText = (qs) => (qs && qs.length ? qs.map((q) => q.keyword || '默认入口').join(' / ') : '检索词未获取');
+  const rounds = el('div', { class: 'cv-rounds' }, [
+    el('div', { class: 'cv-round pin' }, [
+      el('div', { class: 'cv-rt' }, [el('span', { class: 'cv-tag', text: '钉住' }), ` ${p.label} `, el('span', { class: 'num', text: `${p.total} 条` })]),
+      el('div', { class: 'cv-meta', text: `${p.asOf ? `快照于 ${fmtTime(p.asOf)} · ` : ''}检索词：${qText(p.queries)}` }),
+    ]),
+    el('div', { class: 'cv-round now' }, [
+      el('div', { class: 'cv-rt' }, [el('span', { class: 'cv-tag', text: '当前' }), ` ${scopeLabel()} `, el('span', { class: 'num', text: `${resultRows.length} 条` })]),
+      el('div', { class: 'cv-meta', text: `检索词：${qText(factsCacheBatch === (currentScope === 'latest' ? latestBatchId() : currentScope) ? factsCache?.queries : [])} · 按采集时间` }),
+    ]),
+  ]);
+
+  const chips = el('div', { class: 'cv-diffbar', role: 'group', 'aria-label': '差异筛选' });
+  for (const [key, label] of [['all', '全部'], ['onlyA', `仅${p.label}`], ['onlyB', `仅${scopeLabel()}`], ['price', '展示价不同'], ['same', '两轮都有']]) {
+    chips.append(el('button', { type: 'button', class: 'cv-dchip' + (filter === key ? ' on' : ''),
+      'aria-pressed': String(filter === key),
+      onclick: () => { view.dataset.compareFilter = key; delete view.dataset.compareAll; renderPinnedCard(); } },
+    [label, el('span', { class: 'n num', text: String(counts[key]) })]));
+  }
+  chips.append(el('span', { class: 'cv-hint', text: '筛选只改查看范围，不删数据' }));
+
+  const matched = filter === 'all' ? cmp : cmp.filter((r) => r.kind === filter);
+  const showAll = view.dataset.compareAll === '1';
+  const visible = showAll ? matched : matched.slice(0, 20);
+  const cellPrice = (it) => {
+    if (!it) return el('div', { class: 'cv-cellprice none' }, [
+      el('span', { text: '—' }), el('div', { class: 'cv-dnote', text: '此轮无此品' }),
+    ]);
+    if (it.price == null || it.price === '') return el('div', { class: 'cv-cellprice none' }, [
+      el('span', { text: '—' }), el('div', { class: 'cv-dnote', text: '展示价未获取' }),
+    ]);
+    return el('div', { class: 'cv-cellprice' }, [el('span', { class: 'num', text: `¥${it.price}` })]);
+  };
+  const cellGoods = (it) => it
+    ? el('div', { class: 'cv-goods' }, [
+        el('div', { class: 'cv-t', text: it.title || '未取得商品标题' }),
+        el('div', { class: 'cv-gmeta', text: [it.spec ? `规格：${it.spec}` : '', it.site].filter(Boolean).join(' · ') || '来源未获取' }),
+        it.specUsable === false ? el('span', { class: 'cv-badge', text: '规格缺' }) : null,
+      ])
+    : el('span', { class: 'cv-none', text: '此轮无此品' });
+
+  const body = el('tbody', {});
+  const notePrice = (v) => (v == null || v === '' ? '—' : String(v));
+  for (const r of visible) {
+    const priceNote = r.kind === 'price' ? el('div', { class: 'cv-dnote num', text: `${notePrice(r.a?.price)} → ${notePrice(r.b?.price)}` }) : null;
+    body.append(el('tr', { dataset: { kind: r.kind } }, [
+      el('td', { class: 'cv-goods-cell' }, [cellGoods(r.a || r.b)]),
+      el('td', { dataset: { label: `钉住 ${p.label}` } }, [cellPrice(r.a)]),
+      el('td', { dataset: { label: `当前 ${scopeLabel()}` } }, [cellPrice(r.b)]),
+      el('td', { dataset: { label: '差异' } }, [
+        el('span', { class: `cv-delta ${KIND_CLS[r.kind]}`, text: KIND_LABEL[r.kind] }),
+        priceNote || (KIND_NOTE[r.kind] ? el('div', { class: 'cv-dnote', text: KIND_NOTE[r.kind] }) : null),
+      ]),
+    ]));
+  }
+  const table = el('table', { class: 'cv-table' }, [
+    el('thead', {}, [el('tr', {}, [
+      el('th', {}, ['商品']), el('th', {}, [`钉住 · ${p.label}`]), el('th', {}, [`当前 · ${scopeLabel()}`]), el('th', {}, ['差异']),
+    ])]),
+    body,
+  ]);
+  const empty = visible.length ? null : el('p', { class: 'cv-empty', text: '这一类没有商品。' });
+  const expandBtn = matched.length <= 20 ? null : el('button', { type: 'button', class: 'cv-expand',
+    onclick: () => { view.dataset.compareAll = showAll ? '0' : '1'; renderPinnedCard(); } },
+  [showAll ? '收起，只看前 20 条' : `展开全部 ${matched.length} 条`]);
+  const legend = el('div', { class: 'cv-legend' }, [
+    el('span', {}, [el('i', { class: 'dot a' }), '仅钉住轮']),
+    el('span', {}, [el('i', { class: 'dot b' }), '仅当前轮']),
+    el('span', {}, [el('i', { class: 'dot both' }), '两轮都有']),
+    el('span', {}, [el('i', { class: 'dot price' }), '展示价不同']),
+  ]);
+
+  fold.append(head, notice, rounds, chips, el('div', { class: 'cv-tbl-wrap' }, [table, empty]), expandBtn, legend);
+  view.hidden = false;
+  clearNode(view);
+  view.append(fold);
+}
+
 function renderPinnedCard() {
   const card = $('pinned-card');
-  if (!pinnedSnapshot) { card.hidden = true; clearNode(card); card.classList.remove('is-collapsed'); return; }
+  if (!pinnedSnapshot) {
+    card.hidden = true; clearNode(card);
+    $('compare-view').hidden = true; clearNode($('compare-view'));
+    return;
+  }
   const currentBatch = currentScope === 'latest' ? latestBatchId()
     : currentScope === 'all' ? null : currentScope;
   const sameRound = Boolean(currentBatch && currentBatch === pinnedSnapshot.batch);
   card.hidden = false;
   clearNode(card);
-  // 刷新恢复后若又切回钉住的同一真实轮：收成一条提示，点「展开对照」恢复，不再完全消失。
-  if (sameRound && !pinExpanded) {
-    card.classList.add('is-collapsed');
-    const snapAt = pinnedSnapshot.asOf ? ` · 快照于 ${fmtTime(pinnedSnapshot.asOf)}` : '';
-    card.append(
-      el('span', { class: 'pin-collapsed-text', text: `已钉住「${pinnedSnapshot.label}」${snapAt} · 当前就是这一轮，切到其他轮次即可同屏对照。` }),
-      el('button', { type: 'button', class: 'ghost', text: '展开对照', onclick: () => { pinExpanded = true; renderPinnedCard(); } }),
-      el('button', { type: 'button', class: 'ghost', text: '取消钉住', onclick: unpinRound }),
-    );
-    return;
+  // 同轮（自己和自己比无意义）：只留一句提示，切轮统一走顶部「历史轮次」下拉；不再有第二套选轮控件。
+  if (sameRound) {
+    $('compare-view').hidden = true;
+    clearNode($('compare-view'));
   }
-  card.classList.remove('is-collapsed');
   const p = pinnedSnapshot;
   const pct = (n) => `${Math.round((n / p.total) * 100)}%`;
-  const headActions = [];
-  if (sameRound) headActions.push(el('button', { type: 'button', class: 'ghost', text: '收起', onclick: () => { pinExpanded = false; renderPinnedCard(); } }));
-  headActions.push(el('button', { type: 'button', class: 'ghost', text: '取消钉住', onclick: unpinRound }));
   const head = el('div', { class: 'pin-head' }, [
     el('span', { class: 'pin-title', text: `钉住对照 · ${p.label}（${p.total} 条）` }),
     p.asOf ? el('span', { class: 'pin-snap-at', text: `快照于 ${fmtTime(p.asOf)} · 非实时` }) : null,
-    el('div', { class: 'pin-head-actions' }, headActions),
   ]);
   const metrics = el('div', { class: 'pin-metrics' }, [
     el('span', {}, [el('b', { text: '标题可用 ' }), `${p.titleOk}/${p.total} ${pct(p.titleOk)}`]),
@@ -488,7 +645,11 @@ function renderPinnedCard() {
     ]));
     card.append(dirs);
   }
-  card.append(el('p', { class: 'pin-note', text: '只做本轮与钉住轮的差异观察，不描述趋势；展示价不是报价或到手成本。' }));
+  card.append(el('p', { class: 'pin-note', text: sameRound
+    ? '当前查看的就是钉住的这一轮。用上方「历史轮次」切到别的轮次，即可同屏看品差。'
+    : '只做本轮与钉住轮的差异观察，不描述趋势；展示价不是报价或到手成本。' }));
+  // 不同轮：渲染独立对照视图；钉住卡只承载「钉住的是哪一轮」，不再有按钮和跳转。
+  if (!sameRound) renderCompareView(p);
 }
 
 async function loadFacts(batchId) {
