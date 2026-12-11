@@ -1396,6 +1396,9 @@ dialog#clear-confirm[open], .product-drawer[open] { animation: overlay-in var(--
 [hidden] { display: none !important; }
 .product-thumbnail { object-fit: contain; border-radius: 6px; vertical-align: middle; margin-inline-end: 8px; }
 .product-thumbnail-detail { display: block; margin-block-end: 12px; }
+.price-tier-table { width: auto; margin-block: 6px; font-size: .85rem; font-variant-numeric: tabular-nums; }
+.price-tier-table th, .price-tier-table td { padding: 4px 10px; white-space: nowrap; }
+.price-tier-table th:last-child, .price-tier-table td:last-child { text-align: end; }
 .product-image-button { cursor: zoom-in; vertical-align: middle; margin-inline-end: 8px; }
 .product-image-button:has(img) { padding: 0; }
 .product-image-button img { display: block; margin: 0; }

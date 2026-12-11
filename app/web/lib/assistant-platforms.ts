@@ -1,4 +1,4 @@
-import { el, productThumbnail } from './render.js';
+import { el, productThumbnail, priceTiers } from './render.js';
 
 export const platforms = {
   taobao: { name: '淘宝', role: '国内零售', markets: ['CN'] },
@@ -131,8 +131,9 @@ export function platformCards(container, selection, request, endpoint, configUrl
         el('ol', {}, data.items.map((item) => el('li', {}, [
           productThumbnail(item), productLink(item),
           el('p', { class: 'hint', text: [item.supplier, item.price == null ? '' : `${item.price} ${item.currency || ''}（${item.price_type || (platform === '1688' ? '展示批发价' : '展示价')}）`,
-            item.minimumOrder == null ? '' : `${item.minimumOrder} ${item.unit || ''}起批`, item.tiers,
+            item.minimumOrder == null ? '' : `${item.minimumOrder} ${item.unit || ''}起批`,
             item.sales_basis && item.units_sold != null ? `${item.sales_basis}：${item.units_sold}` : '', item.spec].filter(Boolean).join(' · ') }),
+          priceTiers(item.tiers, item),
         ]))),
       );
     }

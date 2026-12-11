@@ -2,7 +2,7 @@
  * 页面逻辑：零构建、零依赖；动态文本一律走 lib/render.js 的 el / renderCell。
  * 工作台按任务、结果、数据源和配置切换视图。轮次和助手需求卡可直接打开。
  */
-import { el, renderCell, clearNode, renderSupplyFacts, productThumbnail } from './lib/render.js';
+import { el, renderCell, clearNode, renderSupplyFacts, productThumbnail, priceTiers } from './lib/render.js';
 import { renderDecisionSettings } from './lib/decision-settings.js';
 import { createResultChart } from './lib/result-chart.js';
 import { renderSelectionProfile } from './lib/selection-profile.js';
@@ -645,6 +645,11 @@ function restoreWorkspace() {
   if (scope !== currentScope) evidenceFilter = null;
   currentScope = scope;
   showWorkspace(view, false);
+  if (view === '1688' && params.has('webQuery')) {
+    const field = $('retail-web-form').elements.namedItem('query');
+    field.value = params.get('webQuery').slice(0, 80);
+    field.focus();
+  }
   if (params.get('fallback') === 'import' && (view === 'retail-research' || Object.hasOwn(domesticPlatforms, view))) {
     $('retail-import-heading').focus();
     $('retail-import-heading').scrollIntoView({ block: 'center' });
@@ -1394,7 +1399,8 @@ async function loadProviderReports(source, selectedReport) {
               [!retail && !item.sales_basis && '口径未知', item.sales_is_estimate === true && '估算']
                 .filter(Boolean).map((label) => `（${label}）`).join('')}` }),
           retail ? el('span', { class: 'footnote', text: item.spec || '规格待核对' }) : null,
-          ...[item.supplier, item.minimumOrder == null ? '' : `${item.minimumOrder} ${item.unit || ''}起批`, item.tiers, item.source, item.observed_at, item.note].filter(Boolean).map((text) => el('span', { class: 'footnote', text })),
+          ...[item.supplier, item.minimumOrder == null ? '' : `${item.minimumOrder} ${item.unit || ''}起批`, item.source, item.observed_at, item.note].filter(Boolean).map((text) => el('span', { class: 'footnote', text })),
+          priceTiers(item.tiers, item),
           el('div', { class: 'inline-actions' }, [
             item.source_url?.startsWith('https://') && item.source_url !== item.url
               ? el('a', { href: item.source_url, target: '_blank', rel: 'noopener noreferrer',

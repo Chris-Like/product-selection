@@ -837,7 +837,8 @@ if (process.argv.includes('--browser')) await safe('TC-N87', '助手与工作台
     const imageUrl = 'https://img.alicdn.com/test-product.png';
     const report = { id: 'image-fixture', provider: 'linkfox', platform: '1688', market: 'CN', query: '支架',
       tool: 'LinkFox', window: '2026-12-10', items: [
-        { title: '有图支架', image_url: imageUrl, url: 'https://detail.1688.com/offer/123.html' },
+        { title: '有图支架', image_url: imageUrl, url: 'https://detail.1688.com/offer/123.html', currency: 'CNY', unit: '件',
+          tiers: JSON.stringify([{ quantity: '1~299', value: '42.00' }, { quantity: '300~999', value: '41.00' }, { quantity: '≥1000', value: '40.00' }]) },
         { title: '无图支架', url: 'https://detail.1688.com/offer/456.html' },
       ] };
     await page.route(imageUrl, (route) => route.fulfill({ contentType: 'image/png', body: Buffer.from(
@@ -850,6 +851,9 @@ if (process.argv.includes('--browser')) await safe('TC-N87', '助手与工作台
     await page.route('**/api/provider-research?**', (route) => route.fulfill({ json: { ok: true, data: [report] } }));
     await page.goto(`${url}/assistant.html?session=image-fixture`);
     await page.locator('#guide-platform-results').getByText('未取得商品图').waitFor();
+    const tiers = page.getByRole('table', { name: '阶梯价' });
+    await tiers.getByRole('cell', { name: '1–299', exact: true }).waitFor();
+    await tiers.getByRole('cell', { name: '42.00', exact: true }).waitFor();
     await page.waitForFunction((src) => [...document.images].some((image) => image.src === src && image.naturalWidth > 0), imageUrl);
     let retries = 0;
     const methods = [];
@@ -873,10 +877,22 @@ if (process.argv.includes('--browser')) await safe('TC-N87', '助手与工作台
     await card.getByRole('link', { name: '查看上次结果' }).click();
 
     await page.locator('[data-reports="linkfox"] details[open]').getByText('未取得商品图').waitFor();
+    await page.getByRole('table', { name: '阶梯价' }).getByRole('cell', { name: '≥1000', exact: true }).waitFor();
     await page.waitForFunction((src) => [...document.images].some((image) => image.src === src && image.naturalWidth > 0), imageUrl);
     await page.locator('[data-reports="linkfox"] details[open]').getByRole('checkbox', { name: '选择 有图支架' }).check();
     await page.getByRole('button', { name: '加入核对清单' }).click();
-    await page.locator('.candidate-card').getByRole('heading', { name: '有图支架' }).waitFor();
+    const candidateCard = page.locator('.candidate-card').filter({ hasText: '有图支架' });
+    await candidateCard.getByRole('heading', { name: '有图支架' }).waitFor();
+    if (await candidateCard.locator('details').filter({ hasText: '来源与找货详情' }).getAttribute('open') !== null) {
+      throw new Error('候选来源详情应默认折叠');
+    }
+    const webHref = await candidateCard.getByRole('link', { name: '用 1688 网页找货' }).getAttribute('href');
+    await candidateCard.getByRole('button', { name: '填写已核对报价' }).click();
+    await candidateCard.getByLabel('同规格报价（含币种、数量档）').waitFor();
+    const sourcingPage = await browser.newPage();
+    await sourcingPage.goto(new URL(webHref, url).href);
+    if (await sourcingPage.locator('#retail-web-form input[name=query]').inputValue() !== '支架') throw new Error('网页找货未带入候选搜索词');
+    await sourcingPage.close();
     await page.waitForFunction((src) => [...document.querySelectorAll('.candidate-card img')].some((image) => image.src === src && image.naturalWidth > 0), imageUrl);
     const snapshot = { title: '淘宝支架', record_status: 'stored', image_url: imageUrl,
       source_url: 'https://item.taobao.com/item.htm?id=123456' };

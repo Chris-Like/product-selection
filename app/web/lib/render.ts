@@ -36,6 +36,32 @@ export function productThumbnail(item) {
   return image;
 }
 
+export function priceTiers(value, { currency, unit } = {}) {
+  if (!value) return null;
+  let rows = value;
+  if (typeof value === 'string') {
+    try { rows = JSON.parse(value.replaceAll('\\~', '~')); }
+    catch { return el('p', { class: 'hint', text: value }); }
+  }
+  if (!Array.isArray(rows)) return typeof value === 'string' ? el('p', { class: 'hint', text: value }) : null;
+  const tiers = rows.flatMap((row) => {
+    const { quantity, value: amount, price } = row || {};
+    const cost = amount ?? price;
+    const count = String(quantity ?? '').trim().replace(/\s*[~～]\s*/gu, '–');
+    return count && cost != null && String(cost).trim() ? [{ count, cost: String(cost) }] : [];
+  });
+  if (!tiers.length) return null;
+  return el('table', { class: 'price-tier-table', 'aria-label': '阶梯价' }, [
+    el('thead', {}, [el('tr', {}, [
+      el('th', { scope: 'col', text: unit ? `采购数量（${unit}）` : '采购数量' }),
+      el('th', { scope: 'col', text: currency ? `单价（${currency}）` : '单价' }),
+    ])]),
+    el('tbody', {}, tiers.map(({ count, cost }) => el('tr', {}, [
+      el('td', { text: count }), el('td', { text: cost }),
+    ]))),
+  ]);
+}
+
 export function clearNode(node) {
   while (node && node.firstChild) node.removeChild(node.firstChild);
 }

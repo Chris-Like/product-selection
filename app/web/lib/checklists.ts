@@ -1,4 +1,4 @@
-import { productThumbnail, el } from './render.js';
+import { productThumbnail, priceTiers, el } from './render.js';
 import { confirmRemoval } from './confirm-removal.js';
 
 const names = { tiktok_shop: 'TikTok Shop', amazon: '亚马逊', ozon: 'Ozon', taobao: '淘宝' };
@@ -49,16 +49,17 @@ function candidateEditor(candidate, write, linkfoxAvailable) {
         el('p', { class: 'hint', text: [item.supplier || '供应商待核对', item.match,
           item.price == null ? '批发价待核对' : `展示批发价 ${item.price} ${item.currency}`,
           item.minimumOrder == null ? '起批量待核对' : `${item.minimumOrder} ${item.unit || ''}起批`].join(' · ') }),
-        item.tiers ? el('p', { text: `价格区间：${item.tiers}` }) : null,
+        priceTiers(item.tiers, item),
       ])))] : [el('p', { text: '本次未返回货源。' })]),
       el('p', { class: 'hint', text: '价格和起批量来自搜索结果。具体 SKU、样品费和运费待核对。' }),
       ...(result.detail ? [el('details', { open: true }, [
         el('summary', { text: `货源详情证据 · ${result.detail.offerId}` }),
         el('a', { href: `https://detail.1688.com/offer/${result.detail.offerId}.html`, text: '打开此货源原页', target: '_blank', rel: 'noopener noreferrer' }),
         el('p', { class: 'hint', text: `${new Date(result.detail.queriedAt).toLocaleString('zh-CN')} · 商品级属性和价格仅供核对，尚未与零售 SKU 匹配。` }),
+        priceTiers(result.detail.tiers.map(({ quantity, price }) => ({ quantity: `≥${quantity}`, price })), { currency: 'CNY', unit: '件' }),
         el('ul', {}, [
           ...result.detail.attributes.map(({ name, value }) => el('li', { text: `${name}：${value}` })),
-          ...result.detail.tiers.map(({ quantity, price }) => el('li', { text: `${quantity} 件起：${price} CNY（商品级阶梯）` })),
+
           ...result.detail.skus.map(({ id, onePiece, listedPrice }) => el('li', { text: `SKU ${id} · 1 件价 ${onePiece ?? '待核对'} · SKU 标示价 ${listedPrice ?? '待核对'}（CNY）` })),
         ]),
       ])] : []),
@@ -100,23 +101,37 @@ function candidateEditor(candidate, write, linkfoxAvailable) {
       }
       if (detail) {
         retailStatus.textContent = updates.length ? `已从原页填入${updates.map(([, , label]) => label).join('、')}，请核对后保存。`
-          : `${detail.message || '本次没有取得可回填的同规格价格。'} 已保存的核对字段保持原值。`;
+          : '原页规格或价格需手工确认。';
+        if (!updates.length) retailStatus.append(' ', editFieldsButton('手工填写规格与零售价', 'spec'));
         return updates.length > 0;
       }
-      retailStatus.textContent = `已读取采集存档 · ${priceBasis} ${source.price ?? '未获取'} · 仍需核对：${pending.join('、')}`;
+      retailStatus.textContent = `已读取${priceBasis}，仍需核对${pending.join('、')}。`;
+      retailStatus.append(' ', editFieldsButton('手工填写规格与零售价', 'spec'));
       return false;
     } catch (error) {
-      retailStatus.textContent = error.message;
+      retailStatus.replaceChildren(error.message, ' ', editFieldsButton('手工填写规格与零售价', 'spec'));
       return false;
     } finally {
       fetchingRetail = false;
     }
   }
-  const auto = observation && el('button', { type: 'button', class: 'ghost', text: '自动找货 · 1688', onclick: () => void source1688() });
-  const manual1688 = () => el('p', { class: 'hint' }, [
-    el('a', { href: 'https://www.1688.com/', target: '_blank', rel: 'noopener noreferrer', text: '打开 1688 手动找货' }),
-    observation?.keyword || observation?.title ? ` · 建议搜索：${observation.keyword || observation.title}` : '',
-  ]);
+  const auto = observation && linkfoxAvailable !== false
+    ? el('button', { type: 'button', class: 'ghost', text: 'LinkFox 找货 · 1688', onclick: () => void source1688() }) : null;
+  function editFieldsButton(text, key) {
+    return el('button', { type: 'button', class: 'ghost', text, onclick: () => {
+      const input = fields[key].input;
+      const section = input.closest('details');
+      if (section) section.open = true;
+      input.focus();
+    } });
+  }
+  const manual1688 = () => {
+    const params = new URLSearchParams({ webQuery: (observation?.keyword || observation?.title || '').slice(0, 80) });
+    return el('div', { class: 'inline-actions' }, [
+      el('a', { href: `/?${params}#1688`, target: '_blank', rel: 'noopener noreferrer', text: '用 1688 网页找货' }),
+      editFieldsButton('填写已核对报价', 'supplier_quote'),
+    ]);
+  };
   async function source1688(includeDetail = false) {
     if (!auto || auto.disabled) return false;
     auto.disabled = true;
@@ -126,35 +141,38 @@ function candidateEditor(candidate, write, linkfoxAvailable) {
         ...ref, verifiedSpec: fields.spec.input.value, includeDetail,
       });
       showSuppliers(result);
-      connectionNotice.hidden = true;
-      queryStatus.textContent = result.items.length ? '货源线索已保存。请确认同规格和数量档，再填写核对报价。' : '平台未返回可用货源。';
+      sourceDetails.open = true;
+      queryStatus.textContent = result.items.length ? `找到 ${result.items.length} 条货源。` : '未找到货源。';
       return Boolean(result.items.length);
     } catch (error) {
-      connectionNotice.hidden = true;
-      queryStatus.replaceChildren(error.message, ' ', el('a', { href: '/?view=config#connections', target: '_blank', rel: 'noopener', text: '查看第三方连接' }));
-      supplierFallback.replaceChildren(manual1688());
+      queryStatus.replaceChildren('LinkFox 查询未完成。 ', el('a', { href: '/?view=config#connections', target: '_blank', rel: 'noopener', text: '查看连接' }));
+      sourceError.textContent = error.message;
+      sourceDetails.open = true;
       return false;
     } finally {
       auto.disabled = false;
     }
   }
-  const supplierFallback = el('div', {}, linkfoxAvailable === false && observation ? [manual1688()] : []);
-  const connectionNotice = el('p', { class: 'hint', hidden: linkfoxAvailable !== false || !observation }, [
-    '本机还没有 LinkFox 连接，可发起检查。', el('a', { href: '/?view=config#connections', target: '_blank', rel: 'noopener', text: '查看第三方连接' }),
+  const sourceError = el('p', { class: 'hint' });
+  const sourceDetails = el('details', {}, [el('summary', { text: '来源与找货详情' }),
+    el('p', { class: 'hint', text: [sourceLabel, observation?.keyword, observation?.source, observation?.shop,
+      observation?.observedAt && new Date(observation.observedAt).toLocaleString('zh-CN'), observation?.priceType, observation?.spec,
+      observation?.minimumOrder == null ? '' : `${observation.minimumOrder} ${observation.unit || ''}起批`].filter(Boolean).join(' · ') }),
+    priceTiers(observation?.tiers, observation),
+    auto ? el('div', { class: 'inline-actions' }, [auto, el('span', { class: 'footnote', text: '约 9 算力/页' })])
+      : el('a', { href: '/?view=config#connections', target: '_blank', rel: 'noopener', text: '配置 LinkFox' }),
+    sourceError, supplierResults, guidance,
   ]);
   const card = el('section', { class: 'candidate-card' }, [
     observation ? productThumbnail(observation) : null,
     el('h3', { text: observation?.title || (observation ? '商品标题未获取' : '原观察已不可见') }),
-    observation ? el('p', { class: 'hint', text: [sourceLabel, observation.keyword, observation.source, observation.shop, observation.observedAt && new Date(observation.observedAt).toLocaleString('zh-CN')].filter(Boolean).join(' · ') })
-      : el('p', { class: 'hint', text: '已填写的核对记录仍可编辑。' }),
-    observation ? el('p', { text: `来源展示价 ${observation.price ?? '待核对'}${observation.price != null && observation.currency ? ` ${observation.currency}` : ''}${observation.priceType ? `（${observation.priceType}）` : ''} · 来源规格 ${observation.spec || '待核对'}` }) : null,
-    site === '1688' && observation && (observation.minimumOrder != null || observation.tiers)
-      ? el('p', { class: 'hint', text: [observation.minimumOrder == null ? '' : `${observation.minimumOrder} ${observation.unit || ''}起批`, observation.tiers].filter(Boolean).join(' · ') }) : null,
-    source,
-    observation && source && site !== '1688' ? el('button', { type: 'button', class: 'ghost', text: '获取规格与零售价', onclick: () => void auditRetail() }) : null,
-    auto, connectionNotice,
-    auto ? el('p', { class: 'hint', text: '每次查询一页，LinkFox 官方标注约消耗 9 算力。' }) : null,
-    retailStatus, queryStatus, supplierFallback, supplierResults, guidance,
+
+    observation?.price != null ? el('p', { class: 'hint', text: `展示价 ${observation.price} ${observation.currency || ''}`.trim() }) : null,
+    el('div', { class: 'inline-actions' }, [source,
+      observation && source && site !== '1688' ? el('button', { type: 'button', class: 'ghost', text: '读取规格与售价', onclick: () => void auditRetail() }) : null]),
+    observation ? manual1688() : null,
+    retailStatus, queryStatus,
+    observation ? sourceDetails : null,
     ...groups.map(([label, keys]) => {
       const inputs = Object.entries(keys).map(([key, name]) => {
         fields[key] = field(name, candidate.fields?.[key]);
@@ -169,7 +187,7 @@ function candidateEditor(candidate, write, linkfoxAvailable) {
       parent?.dispatchEvent(new Event('candidateschange'));
     } }),
   ]);
-  return { card, observation, ref, auditRetail, source1688, showPlan, value: () => ({ ...ref,
+  return { card, observation, ref, auditRetail, source1688: auto ? source1688 : null, showPlan, value: () => ({ ...ref,
     fields: Object.fromEntries(Object.entries(fields).map(([key, item]) => [key, item.input.value])) }) };
 }
 
@@ -187,7 +205,7 @@ function automaticAudit(candidates, prepareTarget, write) {
     const visible = candidates.filter(({ card, observation }) => card.isConnected && observation);
     const steps = [
       ...(all || retail.checked ? visible.map(({ auditRetail }) => auditRetail) : []),
-      ...(all || sourcing.checked ? visible.map(({ source1688 }) => () => source1688(true)) : []),
+      ...(all || sourcing.checked ? visible.filter(({ source1688 }) => source1688).map(({ source1688 }) => () => source1688(true)) : []),
       ...(target.checked ? [prepareTarget()] : []),
       ...((all || suggest.checked) && visible.length ? [async () => {
         adviceStatus.textContent = '正在生成核验、询价与买样建议…';
@@ -228,14 +246,15 @@ function automaticAudit(candidates, prepareTarget, write) {
     if (running) return;
     const count = candidates.filter(({ card, observation }) => card.isConnected && observation).length;
     retail.disabled = !count;
-    sourcing.disabled = suggest.disabled = full.disabled = !count;
+    sourcing.disabled = !candidates.some(({ card, source1688 }) => card.isConnected && source1688);
+    suggest.disabled = full.disabled = !count;
     run.disabled = !(target.checked || (count && (retail.checked || sourcing.checked || suggest.checked)));
-    limits.textContent = count
+    limits.textContent = !sourcing.disabled
       ? `1688 每款最多查一页和一条货源详情，按官方说明合计约 10 算力/款。` : '';
   }
   for (const input of [retail, sourcing, target, suggest]) input.addEventListener('change', update);
-  const panel = el('section', { class: 'checklist-task-card', 'aria-label': '自动核对并回填' }, [
-    el('h3', { text: '自动核对并回填' }),
+  const panel = el('details', { class: 'checklist-task-card' }, [
+    el('summary', { text: '批量查找证据' }),
     el('div', { class: 'inline-actions' }, [
       el('label', {}, [retail, ' 核对已采零售观察']),
       el('label', {}, [sourcing, ' 查询 1688 货源']),
