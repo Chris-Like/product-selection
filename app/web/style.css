@@ -703,6 +703,11 @@ input:is([type='radio'], [type='checkbox']) {
 .checklist-table-wrap { overflow-x: auto; }
 .checklist-table-wrap table { min-width: 440px; }
 .checklist-table-wrap th[scope="row"] { text-align: start; }
+.saved-products-table { width: 100%; }
+.checklist-table-wrap .saved-products-table { min-width: 1080px; }
+.saved-products-table th[scope="row"] { min-width: 150px; }
+.saved-products-table td, .saved-products-table th { vertical-align: middle; overflow-wrap: anywhere; }
+.saved-products-table th[scope="col"], .saved-products-table a { white-space: nowrap; }
 .checklist-market > label:first-child { grid-column: auto; }
 .checklist-actions { margin-top: 12px; }
 .checklist-actions button:last-child { margin-inline-start: auto; }
@@ -1510,4 +1515,45 @@ dialog#clear-confirm[open], .product-drawer[open] { animation: overlay-in var(--
   .next-step-title { font-size: var(--fs-body); margin-bottom: var(--space-1); }
   .next-step-desc, #next-step-desc { display: none; }
   .next-step-card .inline-actions { margin: var(--space-2) 0 0; }
+}
+
+/* 过程报告：每步显示序号 + 状态图标 + 友好文案；颜色只作辅助，图标与文字双编码 */
+.progress-summary { margin: 0 0 var(--space-1); font-weight: var(--fw-medium); }
+.progress-step { align-items: flex-start; gap: var(--space-2); }
+.progress-step[data-phase='degraded'] { border-left: 3px solid var(--color-warn); }
+.progress-step[data-phase='failed'] { border-left: 3px solid var(--color-danger); }
+.step-index {
+  flex: 0 0 auto; min-width: 20px; height: 20px; padding: 0 5px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--surface-sunken); border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs); color: var(--text-muted);
+  font-family: var(--font-mono); font-size: var(--fs-caption); line-height: 1;
+}
+.step-icon {
+  flex: 0 0 auto; width: 20px; height: 20px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: 50%;
+  font-size: var(--fs-caption); font-weight: var(--fw-medium); line-height: 1;
+}
+.step-icon.tone-ok { background: var(--color-success-bg); border-color: var(--color-success-border); color: var(--color-success-text); }
+.step-icon.tone-warn { background: var(--color-warn-bg); border-color: var(--color-warn-border); color: var(--color-warn-text); }
+.step-icon.tone-danger { background: var(--color-danger-bg); border-color: var(--color-danger-border); color: var(--color-danger-text); }
+.step-icon.tone-info { background: var(--color-info-bg); border-color: var(--color-info-border); color: var(--color-info-text); }
+.step-body { flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.step-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.step-title strong { font-size: var(--fs-body); font-weight: var(--fw-medium); color: var(--text-primary); }
+.step-badge {
+  display: inline-flex; align-items: center; padding: 1px var(--space-2);
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-xs);
+  font-size: var(--fs-caption); line-height: var(--lh-caption); white-space: nowrap;
+}
+.step-badge[data-state='ok'] { background: var(--color-success-bg); border-color: var(--color-success-border); color: var(--color-success-text); }
+.step-badge[data-state='warn'] { background: var(--color-warn-bg); border-color: var(--color-warn-border); color: var(--color-warn-text); }
+.step-badge[data-state='danger'] { background: var(--color-danger-bg); border-color: var(--color-danger-border); color: var(--color-danger-text); }
+.step-badge[data-state='info'] { background: var(--color-info-bg); border-color: var(--color-info-border); color: var(--color-info-text); }
+.step-friendly { font-size: var(--fs-body); line-height: var(--lh-body); color: var(--text-secondary); }
+.progress-step .footnote { font-family: var(--font-mono); font-size: var(--fs-caption); overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  .step-body { flex-basis: 100%; }
+  .step-title { gap: var(--space-1); }
 }

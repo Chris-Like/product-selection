@@ -2,7 +2,7 @@
  * 单一任务入口：页面按钮与 Agent Skill 脚本都经 submit() 进命令总线。
  * 服务启动时重放未完成命令（MV3 的「worker 重启重放」在新形态下的触发点改写）。
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ok, err } from '../core/shared/result.ts';
@@ -22,10 +22,11 @@ import { previewRetailWorkbook } from '../core/service/retail-xlsx.ts';
 import { createDirectResearch } from './direct-research.ts';
 import { createSelectionProfiles, selectionContext, conflictsWithSelection } from '../core/service/selection-profile.ts';
 import { createDecisionChecklist } from '../core/service/decision-checklist.ts';
+import { readTaobaoDetail } from '../collector/taobao-detail.ts';
 import { createDecisionSettings } from '../core/service/decision-settings.ts';
 import { createDemandSignalService } from '../core/service/demand-signal.service.ts';
 import { queryFastMossViaCodex } from './fastmoss-codex.ts';
-import { createCollector } from '../collector/run.ts';
+import { createCollector, summarizeRunSites } from '../collector/run.ts';
 import { loadPlaywright, browserUsable } from '../collector/driver.ts';
 import { failure } from '../core/shared/errors.ts';
 import { parsePlatformSelection, type PlatformSelection } from '../core/shared/assistant-contracts.ts';
@@ -42,7 +43,7 @@ const fixedLoginSites = {
 export async function createTaskRuntime({ repos, paths, generateSelection = generateCodexSelection,
   generateAudit = (evidence) => generateCodexSelection('', { auditEvidence: evidence, signal: AbortSignal.timeout(32_000) }),
   direct = createDirectResearch(),
-  fastMossQuery = queryFastMossViaCodex, decisionPolicy = null }) {
+  fastMossQuery = queryFastMossViaCodex, decisionPolicy = null, assistantEnv = process.env }) {
   const common = {
     snapshots: repos.SnapshotRepository,
     events: repos.EventRepository,
@@ -58,7 +59,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     marker: createMarkerService(common),
     decision: createDecisionService(common),
     recovery: createRecoveryService(common),
-    analysis: createAnalysisService({ analysis: repos.AnalysisRepository, settings: repos.SettingsRepository, snapshots: repos.SnapshotRepository, rules: repos.RuleRepository,
+    analysis: createAnalysisService({ analysis: repos.AnalysisRepository, settings: repos.SettingsRepository, snapshots: repos.SnapshotRepository, rules: repos.RuleRepository, runs: repos.RunRepository,
       recoverable: repos.RecoverableRepository }),
   };
   const collector = createCollector({ repos, services, paths });
@@ -68,7 +69,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   const decisionSettings = await createDecisionSettings(repos.SettingsRepository);
   const checklists = createDecisionChecklist(repos.AnalysisRepository, repos.SnapshotRepository, repos.RunRepository,
     services.analysis.counterexample, decisionPolicy, decisionSettings.read);
-  const host = createAssistantHost(repos.SettingsRepository, paths.root);
+  const host = createAssistantHost(repos.SettingsRepository, paths.root, assistantEnv);
   const alliance = createTaobaoAlliance();
   const assistantJobs = new Map();
   let activeAssistantJob;
@@ -100,6 +101,25 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     }
   }
 
+  function source1688Report(data, query, market) {
+    return providerReportInput({ ...data, provider: 'linkfox', market, query,
+      window: data.queriedAt.slice(0, 10), coverage: `首页面返回 ${data.items.length} 条可核对商品`,
+      items: data.items.map((item) => ({ ...item, price_type: '展示批发价' })),
+    });
+  }
+
+  async function restoreLegacy1688Result(result) {
+    const data = result?.data;
+    if (data?.id || !data?.items?.length || data.platform !== '1688' || !data.queriedAt) return result;
+    // 旧版 LinkFox 结果只存于需求卡。使用内容派生的 ID，重复打开仍指向同一份报告。
+    const digest = createHash('sha256').update(JSON.stringify(data)).digest('hex');
+    const id = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-${digest.slice(12, 16)}-${digest.slice(16, 20)}-${digest.slice(20, 32)}`;
+    const existing = (await repos.AnalysisRepository.get(`provider-research:${id}`)).data;
+    if (existing) return { ...result, data: existing };
+    const saved = await providerResearch.save(source1688Report(data, result.query, result.market), { direct: true, id });
+    return saved.ok ? { ...result, data: saved.data } : result;
+  }
+
   async function guidedPlatformQuery(sessionId, input) {
     const research = await services.analysis.getResearch(sessionId);
     if (!research.ok) return research;
@@ -110,23 +130,28 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       conflictsWithSelection(query, research.data.session.selection_context)) {
       return err('STORAGE_FAILED', '平台未选中，或搜索词无效、与排除条件冲突', '检查本轮平台与搜索词');
     }
+    const method = input.method ?? 'auto';
+    if (!['auto', 'web', 'linkfox'].includes(method) || (platform !== '1688' && method !== 'auto')) {
+      return err('STORAGE_FAILED', '当前平台不支持该查询方式', '重新选择平台查询方式');
+    }
     const key = platformResultKey(sessionId, platform);
     if (platformQueries.has(key)) return err('STALE_WRITE', '这个平台正在查询', '等本轮查询结束再试');
     const task = (async () => {
       const options = { platform, market: selected.market, query, limit: 10 };
       const viaHost = platform === 'tiktok_shop' && !direct.status().data.fastmoss;
-      const viaWeb = isDomesticWebSite(platform) && (platform !== '1688' || !direct.status().data.linkfox);
+      const viaWeb = isDomesticWebSite(platform) && (platform !== '1688' || method === 'web' || (method === 'auto' && !direct.status().data.linkfox));
       const response = viaWeb ? await retailWebSearch(options) : platform === '1688' ? await direct.search1688(query)
-        : viaHost ? await fastMossQuery(options, { workspace: paths.root }) : await direct.search(options);
-      let data = response.data ?? null;
-      if (response.ok && data && platform !== '1688' && !viaWeb) {
-        const saved = await submit({ type: 'PROVIDER_RESEARCH_SAVE', direct: !viaHost, report: providerReportInput(data) });
-        if (!saved.ok) return saved;
-        data = saved.data;
+        : viaHost ? await queryHostFastMoss(options) : await direct.search(options);
+      let outcome = response;
+      const data = response.data;
+      if (response.ok && data?.items?.length && !viaWeb) {
+        const report = platform === '1688' ? source1688Report(data, query, selected.market) : providerReportInput(data);
+        outcome = await submit({ type: 'PROVIDER_RESEARCH_SAVE', direct: !viaHost, report });
       }
-      const result = { platform, market: selected.market, query, state: !response.ok ? 'failed' : data?.items?.length ? 'done' : 'empty',
-        message: response.ok ? null : response.message, data };
-      if (!response.ok) {
+      const saved = outcome.data ?? null;
+      const result = { platform, market: selected.market, query, method, state: !outcome.ok ? 'failed' : saved?.items?.length ? 'done' : 'empty',
+        message: outcome.ok ? null : [outcome.message, outcome.hint].filter(Boolean).join('。'), code: outcome.ok ? null : outcome.code, completed_at: new Date().toISOString(), data: saved };
+      if (!outcome.ok || result.state === 'empty') {
         const previous = (await repos.AnalysisRepository.get(key)).data;
         if (previous?.data?.items?.length) result.previous = previous.data;
         else if (previous?.previous) result.previous = previous.previous;
@@ -134,15 +159,22 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       await repos.AnalysisRepository.set(key, result);
       return ok(result);
     })().finally(() => platformQueries.delete(key));
-    platformQueries.set(key, task);
+    platformQueries.set(key, { query, method });
     return task;
+  }
+
+  async function queryHostFastMoss(options) {
+    if ((await host.status()).data.host === 'workbuddy') {
+      return err('AUTH_REQUIRED', '请在 WorkBuddy 对话使用已授权的 FastMoss', '在宿主对话查询后，通过 Skill 回传报告');
+    }
+    return fastMossQuery(options, { workspace: paths.root });
   }
 
   async function refreshBatchFacts(batchId) {
     const run = (await repos.RunRepository.find(batchId)).data;
     if (!run?.ended_at || run.deleted_at) return;
     const plan = (await repos.AnalysisRepository.get(`plan:${batchId}`)).data;
-    await services.analysis.facts(batchId, { plan, queryResults: run.sites || [] });
+    await services.analysis.facts(batchId, { plan, queryResults: run.units || run.sites || [] });
   }
 
   async function closeInterruptedCapture(run) {
@@ -150,15 +182,18 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     const stored = (await repos.SnapshotRepository.findByBatch(batchId)).data
       .filter((row) => row.record_status === 'stored').length;
     const message = '本轮采集中断。已保存的商品明细仍可查看，未完成的搜索词可另开一轮采集。';
-    const sites = (run.sites || []).map((site) => ['pending', 'running'].includes(site.status)
+    const sites = (run.units || run.sites || []).map((site) => ['pending', 'running'].includes(site.status)
       ? { ...site, status: 'failed', reason: '本轮采集中断' } : site);
     for (const unit of run.plan_units || []) {
       if (!sites.some((site) => site.query_id === unit.query_id)) {
-        sites.push({ ...unit, status: 'failed', reason: '采集中断前未执行此搜索词' });
+        sites.push({ ...unit, status: unit.url_pattern_check === false ? 'rule_missing' : 'failed', stored: 0,
+          reason: unit.reason || '采集中断前未执行此搜索词',
+          ...(run.units && { commandId: `${batchId}:${unit.site_id}:${unit.query_id}` }) });
       }
     }
     const status = { state: stored ? 'partial' : 'failed', ended_at: new Date().toISOString(), sites, message };
-    await repos.RunRepository.upsert({ batch_id: batchId, ...status, stored });
+    await repos.RunRepository.upsert({ batch_id: batchId, ...status, stored,
+      ...(run.units && { units: sites, sites: summarizeRunSites(sites) }) });
     const task = (await repos.TaskRepository.get()).data;
     if (task.batch_id === batchId && task.state === 'running') await repos.TaskRepository.patch(status);
     return { ...status, batchId, results: sites, stored };
@@ -168,9 +203,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     if (await services.analysis.getMode() !== 'agent_assisted') {
       return err('PERMISSION_DENIED', '请在基础配置中开启 Agent 协作。', '开启后回到助手点击下一步');
     }
-    if ((await host.status()).data.host !== 'codex') {
-      return err('PERMISSION_DENIED', '网页内生成目前支持 Codex。请在基础配置选择 Codex。', '切换后回到助手点击下一步');
-    }
+    const useWorkBuddy = (await host.status()).data.host === 'workbuddy';
     const controller = new AbortController();
     if (signal.aborted) return err('STALE_WRITE', '已取消生成', '可以修改需求后重试');
     let onCancel;
@@ -185,7 +218,10 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     let localFallbackReason = '';
     let networkIssue = false;
     const timeout = new Error('Codex timeout');
-    try {
+    if (useWorkBuddy) {
+      guidance = localAssistantGuidance(text, context);
+      localFallbackReason = 'workbuddy';
+    } else try {
       updatePhase('generating');
       guidance = await Promise.race([
         generateSelection(text, { signal: AbortSignal.any([controller.signal, signal]), selectionContext: context, purpose,
@@ -230,7 +266,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
         guidance.recommendations = recommendationsFromQueries(guidance.queries);
       }
     }
-    if (!guidance.queries.length) {
+    if (!guidance.queries.length && !useWorkBuddy) {
       return err('STORAGE_FAILED', '当前方向与本轮排除条件冲突', '修改需求，或在本轮取消对应偏好');
     }
     const started = await services.analysis.startAgentResearch({ taskType: guidance.taskType }, context);
@@ -289,14 +325,14 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     const siteId = 'taobao'; // 与智能助手的计划编译站点一致
     const site = (await repos.SiteRepository.get(siteId)).data;
     const mode = settings.analysis_mode || 'agent_assisted';
-    const issue = (code, message) => ({ ready: false, code, message, site_id: siteId });
-    if (mode !== 'agent_assisted') return issue('ASSISTANT_DISABLED', '请在配置页启用智能选品助手。');
-    if (!site?.enabled || !site.terms_checked) return issue('SITE_DISABLED', '请在配置页核验并启用淘宝。');
+    const issue = (code, message, site_id = siteId) => ({ ready: false, code, message, site_id });
+    if (mode !== 'agent_assisted') return issue('ASSISTANT_DISABLED', '请在基础配置中开启 Agent 协作。', null);
+    if (!site?.enabled || site.deleted_at || !site.terms_checked) return issue('SITE_DISABLED', '请在配置页核验并启用淘宝。');
     const rule = (await repos.RuleRepository.get(siteId, site.rule_version || 'v1')).data;
     if (!rule?.entry_urls?.[0]) return issue('RULE_MISSING', '淘宝采集入口暂不可用。');
     const auth = await collector.auth.status(siteId);
     if (auth.logging_in) return issue('AUTH_IN_PROGRESS', '请完成浏览器里的淘宝登录。');
-    if (auth.status === 'captcha_blocked') return issue('AUTH_REQUIRED', '淘宝需要你在浏览器中完成验证。');
+    // 登录态门禁只看凭据；验证拦截是采集态，由本轮采集结果如实呈现，不在这里冒充登录问题。
     const check = await collector.auth.requireValid(siteId, { markExpired: false });
     if (!check.ok) return issue(check.code, check.code === 'AUTH_EXPIRED' ? '淘宝登录已过期，请重新登录。' : '采集前需要你登录一次淘宝。');
     return { ready: true, site_id: siteId };
@@ -320,6 +356,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       return repos.AnalysisRepository.set(key, [...list, { id: randomUUID(), title, done: false }]);
     },
     SELECTION_PROFILE_UPDATE: (command) => profiles.update(command),
+    DECISION_CHECKLIST_DELETE: (command) => checklists.remove(command),
     DECISION_CHECKLIST_SAVE: (command) => checklists.save(command),
     DECISION_LAYER_UPDATE: (command) => checklists.updateDecisionLayer(command),
     DECISION_SETTINGS_UPDATE: (command) => decisionSettings.update(command),
@@ -348,6 +385,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     },
     SETTINGS_UPDATE: (c) => services.analysis.setMode(c.analysis_mode),
     INTENT_SET: (c) => services.analysis.setIntent(c),
+    GUIDE_CANDIDATES_SET: (c) => services.analysis.setGuideCandidates(c),
     PLAN_COMPILE: (c) => services.analysis.compile(c),
     RESEARCH_SESSION_START: (c) => services.analysis.startResearch(c),
     GUIDANCE_ANSWER_SET: (c) => services.analysis.answerResearch(c),
@@ -413,7 +451,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       const batchId = c.batchId || `batch:${c.commandId}`;
       const existing = (await repos.RunRepository.find(batchId)).data;
       if (existing?.ended_at) return ok({
-        state: existing.state, batchId, results: existing.sites || [], stored: existing.stored || 0,
+        state: existing.state, batchId, results: existing.units || existing.sites || [], stored: existing.stored || 0,
       });
       // 页面先保存 intent/plan，再把同一批次交给采集器，避免“只改显示、不改实际 URL”。
       const savedPlan = c.batchId ? (await repos.AnalysisRepository.get(`plan:${c.batchId}`)).data : null;
@@ -465,7 +503,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       const capture = previous ? null : await handlers.CAPTURE_RUN({ batchId: plan.batch_id, plan });
       const run = (await repos.RunRepository.find(plan.batch_id)).data;
       const facts = run?.ended_at
-        ? (await services.analysis.facts(plan.batch_id, { plan, queryResults: run.sites })).data
+        ? (await services.analysis.facts(plan.batch_id, { plan, queryResults: run.units || run.sites })).data
         : null;
       return ok({ run, facts, capture_error: capture?.ok === false ? capture : null });
     },
@@ -559,6 +597,11 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   await bus.replay();
 
   function submit(input) {
+    if (input.type === 'GUIDE_CANDIDATES_SET') {
+      return services.analysis.validateGuideCandidates(input).then((validated) => validated.ok
+        ? bus.execute({ ...validated.data, commandId: `guide:${randomUUID()}`, type: input.type })
+        : validated);
+    }
     const command = {
       ...input,
       commandId: input.commandId || `cmd:${randomUUID()}`,
@@ -586,9 +629,23 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   async function captureStatus() {
     const result = await repos.TaskRepository.get();
     const task = result.data;
-    if (!task?.batch_id || task.state === 'running') return result;
+    if (!task?.batch_id) return result;
     const run = (await repos.RunRepository.find(task.batch_id)).data;
-    return run && !run.deleted_at ? result : ok({ state: 'idle', sites: [], started_at: null, ended_at: null, message: '' });
+    if (task.state === 'running' || (run && !run.deleted_at)) return ok({ ...task, a0: await a0Report(task.batch_id, run) });
+    return ok({ state: 'idle', sites: [], started_at: null, ended_at: null, message: '' });
+  }
+
+  async function a0Report(batchId, run) {
+    const [intent, plan, facts] = await Promise.all(['intent', 'plan', 'facts']
+      .map(async (key) => (await repos.AnalysisRepository.get(`${key}:${batchId}`)).data));
+    if (!intent && !plan) return null;
+    const snapshotId = run?.guide_snapshot_id || intent?.guide_snapshot_id;
+    const snapshot = snapshotId && (await repos.AnalysisRepository.get(snapshotId)).data;
+    return {
+      intent: Boolean(intent), plan: Boolean(plan), skipped_units: plan?.coverage_declaration?.skipped_units || [],
+      guide_source: snapshot?.source || (intent?.guide_source === 'local_template' ? 'local_template' : null),
+      guide_rejected: intent?.guide_rejected || null, facts: Boolean(facts),
+    };
   }
 
   async function state() {
@@ -627,7 +684,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     todos: async () => ok((await repos.AnalysisRepository.get('workbench:todos')).data || []),
     guidedPlatformQuery,
     retailWebSearch,
-    auditCandidateRetail: checklists.auditRetail,
+    auditCandidateRetail: (input) => checklists.auditRetail(input, (url) => readTaobaoDetail(url, collector.auth)),
     suggestCandidateAudit: async (input) => checklists.suggestAudit(input,
       (await services.analysis.getMode()) === 'agent_assisted' && (await host.status()).data.host === 'codex' ? generateAudit : null),
     sourceCandidate1688: (input) => checklists.source1688(input, direct.search1688, direct.detail1688),
@@ -636,6 +693,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     selectionProfile: profiles.read,
     directResearchStatus: direct.status,
     configureDirectResearch: direct.configure,
+    testDirectResearchConnection: direct.testConnection,
     directResearchSearch: async (input) => {
       const result = await direct.search(input);
       if (!result.ok || !result.data) return result;
@@ -650,7 +708,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
         !query || query.length > 80 || ![10, 20].includes(limit)) {
         return err('STORAGE_FAILED', '当前仅支持 TikTok Shop 后台查询', '检查平台、站点和关键词');
       }
-      const result = await fastMossQuery({ market, query, limit }, { workspace: paths.root });
+      const result = await queryHostFastMoss({ market, query, limit });
       if (!result.ok || !result.data) return result;
       return submit({ type: 'PROVIDER_RESEARCH_SAVE', report: providerReportInput(result.data) });
     },
@@ -740,23 +798,33 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     providerReports: providerResearch.list,
     demandSignals: demandSignals.list,
     assistantHistory: async () => {
-      const [storedSessions, storedRuns] = await Promise.all([
-        repos.AnalysisRepository.list('session:'), repos.RunRepository.list(),
+      const [storedSessions, storedRuns, platformResults] = await Promise.all([
+        repos.AnalysisRepository.list('session:'), repos.RunRepository.list(), repos.AnalysisRepository.list('guided-platform:'),
       ]);
       if (!storedSessions.ok) return storedSessions;
       if (!storedRuns.ok) return storedRuns;
-      const byBatch = new Map(storedSessions.data.map(({ value }) => value)
-        .filter((session) => session?.batch_id && session.session_id)
-        .map((session) => [session.batch_id, session]));
-      const completed = storedRuns.data.filter((run) => run.ended_at && byBatch.has(run.batch_id))
-        .sort((a, b) => String(b.ended_at).localeCompare(String(a.ended_at)));
-      return ok(await Promise.all(completed.map(async (run) => {
-        const session = byBatch.get(run.batch_id);
+      if (!platformResults.ok) return platformResults;
+      const byBatch = new Map(storedRuns.data.filter((run) => run.ended_at && !run.deleted_at).map((run) => [run.batch_id, run]));
+      const bySession = new Map();
+      for (const { key, value } of platformResults.data) {
+        const id = key.slice('guided-platform:'.length, key.lastIndexOf(':'));
+        const rows = bySession.get(id) || [];
+        rows.push(value);
+        bySession.set(id, rows);
+      }
+      const sessions = storedSessions.data.map(({ value }) => value).filter((session) => session?.session_id && session.state !== 'cancelled');
+      const history = await Promise.all(sessions.map(async (session) => {
+        const run = byBatch.get(session.batch_id);
+        const rows = bySession.get(session.session_id) || [];
+        if (!run && (session.batch_id || !rows.length)) return null;
         const draft = (await repos.AnalysisRepository.get(`plan-draft:${session.session_id}`)).data;
-        return { sessionId: session.session_id, batchId: run.batch_id, endedAt: run.ended_at,
+        const endedAt = [run?.ended_at, ...rows.map((row) => row.completed_at || row.data?.imported_at || row.data?.queriedAt)]
+          .filter(Boolean).sort().at(-1) || session.updated_at;
+        return { sessionId: session.session_id, batchId: run?.batch_id, endedAt,
           title: draft?.requirements_summary || draft?.requirements || draft?.queries?.join('、') || '选品采集',
-          count: run.stored ?? 0 };
-      })));
+          count: (run?.stored || 0) + rows.reduce((total, row) => total + (row.data?.items?.length || 0), 0) };
+      }));
+      return ok(history.filter(Boolean).sort((a, b) => String(b.endedAt).localeCompare(String(a.endedAt))));
     },
     guidedStatus: async (id) => {
       const research = await services.analysis.getResearch(id);
@@ -764,8 +832,10 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
         (!research.data.draft.requirements && research.data.session.state !== 'plan_confirmed')) {
         return err('STALE_WRITE', '这个引导任务不可用', '回到对话打开最新的需求卡');
       }
-      const { session, draft } = research.data;
+      const { session, draft, plan } = research.data;
       const run = session.batch_id ? (await repos.RunRepository.find(session.batch_id)).data : null;
+      const resultRemoved = Boolean(run?.deleted_at || (!run && session.state === 'plan_confirmed' && session.plan_id
+        && (!plan || await repos.RunRepository.wasPurged(session.batch_id))));
       const facts = run?.ended_at && !run.deleted_at ? (await repos.AnalysisRepository.get(`facts:${run.batch_id}`)).data : null;
       const displayDraft = guidedRecommendationView(draft, session.selection_context);
       const platformResults = {};
@@ -773,10 +843,22 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
         if (platform === 'taobao') continue;
         const key = platformResultKey(id, platform);
         const saved = (await repos.AnalysisRepository.get(key)).data;
-        if (platformQueries.has(key)) platformResults[platform] = { ...saved, state: 'running' };
-        else if (saved) platformResults[platform] = saved;
+        const pending = platformQueries.get(key);
+        if (pending) platformResults[platform] = { state: 'running', query: pending.query, method: pending.method, previous: saved?.data?.items?.length ? saved.data : saved?.previous };
+        else if (saved) {
+          const result = platform === '1688' ? await restoreLegacy1688Result(saved) : saved;
+          const previous = platform === '1688' && result.previous
+            ? (await restoreLegacy1688Result({ ...result, data: result.previous,
+              query: result.previous.query || result.previous.keyword || result.query })).data : result.previous;
+          platformResults[platform] = previous ? { ...result, previous } : result;
+        }
       }
-      return ok({ session, draft: displayDraft, run, facts, platformResults,
+      const guidance = session.batch_id ? await a0Report(session.batch_id, run) : null;
+      const currentGuide = !session.batch_id && session.mode === 'agent_assisted'
+        ? (await services.analysis.guide(session.target_site || 'taobao')).data : null;
+      return ok({ session, draft: displayDraft, run, facts, platformResults, result_removed: resultRemoved,
+        guide_source: guidance?.guide_source || currentGuide?.source || (draft.local_fallback ? 'local_template' : null),
+        guide_rejected: guidance?.guide_rejected || currentGuide?.rejection_reason || null,
         needs_local_repair: session.state === 'plan_draft' && needsLocalDraftRepair(draft, session.selection_context) });
     },
     assistantReadiness: async () => ok(await assistantReadiness()),
@@ -810,13 +892,16 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
       return services.query.dashboard({ ...filters, batchId, latestBatchId: latestRun?.batch_id || null, evidence,
         excludedBatchIds: allRuns.filter((run) => run.deleted_at).map((run) => run.batch_id) });
     },
-    runs: () => repos.RunRepository.list(),
+    runs: async () => {
+      const result = await repos.RunRepository.list();
+      return result.ok ? ok(await Promise.all(result.data.map(async (run) => ({ ...run, a0: await a0Report(run.batch_id, run) })))) : result;
+    },
     visibleFacts: async (batchId) => {
       const run = (await repos.RunRepository.find(batchId)).data;
       if (run?.deleted_at) return ok(null);
       const saved = await repos.AnalysisRepository.get(`facts:${batchId}`);
       if (run?.ended_at && !saved.data?.field_availability) {
-        return services.analysis.facts(batchId, { queryResults: run.sites || [] });
+        return services.analysis.facts(batchId, { queryResults: run.units || run.sites || [] });
       }
       return saved;
     },

@@ -2,11 +2,11 @@
  * 页面逻辑：零构建、零依赖；动态文本一律走 lib/render.js 的 el / renderCell。
  * 工作台按任务、结果、数据源和配置切换视图。轮次和助手需求卡可直接打开。
  */
-import { el, renderCell, clearNode, renderSupplyFacts } from './lib/render.js';
+import { el, renderCell, clearNode, renderSupplyFacts, productThumbnail } from './lib/render.js';
 import { renderDecisionSettings } from './lib/decision-settings.js';
 import { createResultChart } from './lib/result-chart.js';
 import { renderSelectionProfile } from './lib/selection-profile.js';
-import { renderChecklists, counterexampleEditor } from './lib/checklists.js';
+import { renderSavedChecklists, renderChecklists, counterexampleEditor } from './lib/checklists.js';
 import { confirmRemoval } from './lib/confirm-removal.js';
 
 const $ = (id) => document.getElementById(id);
@@ -45,7 +45,7 @@ let effectivePlanRequest = 0;
 let researchSession = null;
 const domesticPlatforms = { taobao: '淘宝', '1688': '1688', pinduoduo: '拼多多', douyin: '抖音', xiaohongshu: '小红书' };
 const crossBorderPlatforms = { amazon: '亚马逊', tiktok_shop: 'TikTok Shop', ozon: 'Ozon' };
-const workspaceTitles = { tasks: '选品任务', results: '商品结果', profile: '个人中心', checklists: '选品核对清单', todos: '待办列表', 'retail-research': '国内导入记录',
+const workspaceTitles = { tasks: '选品任务', results: '商品结果', profile: '个人中心', checklists: '选品核对清单', 'saved-checklists': '已保存的核对清单', todos: '待办列表', 'retail-research': '国内导入记录',
   'fastmoss-research': 'FastMoss 趋势', 'linkfox-research': '全部 LinkFox 报告', config: '基础配置',
   ...domesticPlatforms, ...crossBorderPlatforms };
 const reportRequests = new Map();
@@ -73,7 +73,7 @@ const post = (p, body = {}) => api(p, { method: 'POST', body });
 
 async function projectData(path, body) {
   const result = body ? await post(path, body) : await api(path);
-  if (!result.ok) throw new Error(result.message);
+  if (!result.ok) throw new Error([result.message, result.hint].filter(Boolean).join('。'));
   return result.data;
 }
 
@@ -534,15 +534,17 @@ function showWorkspace(view, updateUrl = true, checklistSeed) {
   $('workspace-title').textContent = workspaceTitles[view];
   if (view === 'results' || view === 'tasks') void loadDemandSignals();
   if (view === 'todos') void loadTodos();
+  if (view === 'saved-checklists') void renderSavedChecklists($('saved-checklists'), projectData, projectData, returnSession);
   if (view === 'checklists') {
     const params = new URLSearchParams(location.search);
-    const seed = { title: params.get('direction') || '', platform: params.get('platform') || '', batch_id: params.get('checklistBatch') || undefined,
+    const seed = { id: params.get('checklist') || undefined, title: params.get('direction') || '', platform: params.get('platform') || '', batch_id: params.get('checklistBatch') || undefined,
       market: params.get('market') || '', fields: { gap: params.get('gap') || '', next_action: params.get('next') || '' } };
-    const urlSeed = seed.title ? JSON.stringify(seed) : null;
+    const urlSeed = seed.title || seed.id ? JSON.stringify(seed) : null;
     const container = $('decision-checklists');
     if (checklistSeed || (urlSeed && urlSeed !== mountedChecklistSeed) || !container.querySelector('.checklist-editor, [data-checklists-loading]')) {
       mountedChecklistSeed = urlSeed;
-      void renderChecklists(container, projectData, projectData, checklistSeed || seed);
+      void renderChecklists(container, projectData, projectData, { ...(checklistSeed || seed),
+        assistantSessionId: returnSession || undefined });
     }
   }
   if (view === 'profile') {
@@ -583,7 +585,7 @@ function showWorkspace(view, updateUrl = true, checklistSeed) {
       (isDomestic && panel === 'retail-research') ||
       (view === 'taobao' && panel === 'tasks') ||
       (isCrossBorder && panel === 'platform-research') ||
-      (isCrossBorder && panel === 'linkfox-research') ||
+      ((isCrossBorder || view === '1688') && panel === 'linkfox-research') ||
       (view === 'tiktok_shop' && panel === 'fastmoss-research'));
   }
   $('retail-search').hidden = !showTaobaoSearch;
@@ -604,9 +606,10 @@ function showWorkspace(view, updateUrl = true, checklistSeed) {
   }
   if (view === 'retail-research' || isDomestic) void loadRetailView(showTaobaoSearch);
   if (view === 'fastmoss-research' || view === 'tiktok_shop') void loadProviderReports('fastmoss');
-  if (view === 'linkfox-research' || isCrossBorder) void loadProviderReports('linkfox');
+  if (view === 'linkfox-research' || view === '1688' || isCrossBorder) void loadProviderReports('linkfox');
   if (isCrossBorder) configureResearchForm(view);
   if (view === 'tiktok_shop' || isConfig) void loadFastMossConnection();
+  if (view === 'amazon' || view === 'ozon') void checkLinkFoxConnection();
   if (isConfig) void loadConnectionStatus();
   if (previous !== view && updateUrl) window.scrollTo(0, 0);
 }
@@ -616,6 +619,10 @@ async function checkLinkFoxConnection() {
   status.textContent = '正在检查本机连接…';
   try {
     const connection = await projectData('/api/direct-research/connection');
+    if (workspaceView === 'amazon' || workspaceView === 'ozon') {
+      $('platform-research-form').querySelector('button[type=submit]').disabled = !connection.linkfox;
+      $('research-host-status').textContent = connection.linkfox ? 'LinkFox 已配置，可查询商品。' : '请在第三方连接应用 LinkFox API Key。';
+    }
     status.textContent = connection.linkfox
       ? '本机已配置 LinkFox 凭据。1688 商品搜索权限以实际查询为准。'
       : '本机未配置 LinkFox 连接，1688 自动查询暂不可用。';
@@ -638,6 +645,10 @@ function restoreWorkspace() {
   if (scope !== currentScope) evidenceFilter = null;
   currentScope = scope;
   showWorkspace(view, false);
+  if (params.get('fallback') === 'import' && (view === 'retail-research' || Object.hasOwn(domesticPlatforms, view))) {
+    $('retail-import-heading').focus();
+    $('retail-import-heading').scrollIntoView({ block: 'center' });
+  }
 }
 
 const AUTH_LABEL = {
@@ -726,7 +737,7 @@ async function loadTodos() {
 function renderAuthAlert() {
   const names = new Map();
   for (const [id, st] of Object.entries(authStatesCache)) {
-    if (id === 'taobao' && (st?.status === 'expired' || st?.status === 'captcha_blocked')) names.set(id, '淘宝');
+    if (Object.hasOwn(domesticPlatforms, id) && st?.status === 'expired') names.set(id, domesticPlatforms[id]);
   }
   const last = runsCache[runsCache.length - 1];
   for (const s of last?.sites || []) {
@@ -735,6 +746,7 @@ function renderAuthAlert() {
   }
   const box = $('auth-alert');
   if (!names.size) { box.classList.add('hidden'); return; }
+  $('auth-alert-go').dataset.site = names.keys().next().value;
   $('auth-alert-text').textContent = `${[...names.values()].join('、')} 的登录态需要重新授权。请到「配置」页点该站的「登录」，本人在打开的浏览器里登录一次；工具不保存、不代填密码。`;
   box.classList.remove('hidden');
 }
@@ -1058,7 +1070,7 @@ function renderResultTable() {
   clearNode(box);
   renderResultPagination();
   const compareStatus = el('span', { class: 'hint', role: 'status' });
-  const compare = el('button', { type: 'button', text: '加入候选对照', onclick: () => {
+  const compare = el('button', { type: 'button', text: '加入核对清单', onclick: () => {
     const candidates = [...comparisonSelection.values()];
     showWorkspace('checklists', true, { title: candidates[0].observation.title?.slice(0, 160) || '商品候选对照', candidates });
     comparisonSelection.clear();
@@ -1097,7 +1109,7 @@ function renderResultTable() {
         else if (comparisonSelection.size < 3) comparisonSelection.set(s.snapshot_id, {
           batchId: s.batch_id, snapshotId: s.snapshot_id,
           observation: { title: s.title, url: s.source_url, shop: s.shop_name || s.shop, site: snapshotSite(s),
-            price: s.price, priceType: s.price_type, spec: s.spec, pageKind: s.page_kind, observedAt: s.as_of },
+            thumbnail: s.thumbnail, image_url: s.image_url, price: s.price, priceType: s.price_type, spec: s.spec, pageKind: s.page_kind, observedAt: s.as_of },
         });
         else {
           select.checked = false;
@@ -1310,13 +1322,14 @@ async function loadProviderReports(source, selectedReport) {
   try {
     const params = new URLSearchParams({ provider: source });
     if (filter) params.set('platform', filter);
+    const selected = selectedReport || new URLSearchParams(location.search).get('report');
+    if (selected) params.set('report', selected);
     const result = await api(`/api/provider-research?${params}`);
     if (!isCurrent()) return;
     if (!result.ok) throw new Error();
     clearNode(list);
     const reports = (result.data || []).filter((report) =>
       report.provider === source && (!filter || report.platform === filter));
-    const selected = selectedReport || new URLSearchParams(location.search).get('report');
     if (!reports.length) list.textContent = '暂无外部调研记录。';
     for (const report of reports) {
       const names = { fastmoss: 'FastMoss', linkfox: 'LinkFox', taobao_alliance: '淘宝联盟', retail_csv: '表格导入', retail_web: '网页采集' };
@@ -1336,6 +1349,21 @@ async function loadProviderReports(source, selectedReport) {
         );
       }
       const rows = el('div', { class: 'list' });
+      const selectedItems = new Set();
+      const selectionStatus = el('span', { class: 'hint', role: 'status' });
+      const compare = el('button', { type: 'button', text: '加入核对清单', disabled: true, onclick: () => {
+        const candidates = [...selectedItems].map((item) => ({
+          batchId: `${report.provider === 'retail_csv' ? 'retail-import' : 'provider-report'}:${report.id}`,
+          snapshotId: `item:${report.items.indexOf(item) + 1}`,
+          observation: { title: item.title, keyword: report.query, url: item.url, site: report.platform,
+            thumbnail: item.thumbnail, image_url: item.image_url,
+            price: item.price, currency: item.currency, priceType: item.price_type, spec: item.spec,
+            observedAt: item.observed_at || report.window, source: report.tool,
+            shop: item.supplier, minimumOrder: item.minimumOrder, unit: item.unit, tiers: item.tiers },
+        }));
+        if (candidates.length) showWorkspace('checklists', true, { title: report.query.slice(0, 160), candidates });
+      } });
+      if (report.items.some(({ url }) => url)) block.append(el('div', { class: 'inline-actions' }, [compare, selectionStatus]));
       function budgetGroup(item) {
         if (item.price == null || item.currency !== 'CNY') return 'unknown';
         return item.price <= report.budget ? 'budget' : 'over';
@@ -1346,8 +1374,16 @@ async function loadProviderReports(source, selectedReport) {
         if (!items.length) rows.append(el('p', { class: 'hint', text: '此分组暂无候选。' }));
         for (const item of items) {
           rows.append(el('div', { class: 'row' }, [
+          item.url ? el('input', { type: 'checkbox', checked: selectedItems.has(item), 'aria-label': `选择 ${item.title}`, onchange: (event) => {
+            const checkbox = event.currentTarget;
+            if (!checkbox.checked) selectedItems.delete(item);
+            else if (selectedItems.size < 3) selectedItems.add(item);
+            else checkbox.checked = false;
+            compare.disabled = !selectedItems.size;
+            selectionStatus.textContent = `已选 ${selectedItems.size} / 3 个候选`;
+          } }) : null,
           el('div', { class: 'grow' }, [
-            item.thumbnail ? el('img', { class: 'product-thumbnail', src: item.thumbnail, alt: '', loading: 'lazy', width: 52, height: 52 }) : null,
+            productThumbnail(item),
             el('strong', { text: item.title_zh || item.title }),
             item.title_zh && item.title_zh !== item.title
               ? el('div', { class: 'footnote', text: item.title }) : null,
@@ -1358,7 +1394,7 @@ async function loadProviderReports(source, selectedReport) {
               [!retail && !item.sales_basis && '口径未知', item.sales_is_estimate === true && '估算']
                 .filter(Boolean).map((label) => `（${label}）`).join('')}` }),
           retail ? el('span', { class: 'footnote', text: item.spec || '规格待核对' }) : null,
-          ...[item.source, item.observed_at, item.note].filter(Boolean).map((text) => el('span', { class: 'footnote', text })),
+          ...[item.supplier, item.minimumOrder == null ? '' : `${item.minimumOrder} ${item.unit || ''}起批`, item.tiers, item.source, item.observed_at, item.note].filter(Boolean).map((text) => el('span', { class: 'footnote', text })),
           el('div', { class: 'inline-actions' }, [
             item.source_url?.startsWith('https://') && item.source_url !== item.url
               ? el('a', { href: item.source_url, target: '_blank', rel: 'noopener noreferrer',
@@ -1405,7 +1441,7 @@ let assistantConnectionRequest = 0;
 function renderAssistantHost(config) {
   assistantConnectionRequest += 1;
   savedAssistantHost = config;
-  $('assistant-host').value = config.host;
+  $('assistant-host').value = config.preference || config.host;
   $('assistant-host-status').textContent = config.host === 'codex'
     ? '网页内生成建议使用本机已登录的 Codex CLI。'
     : 'WorkBuddy 可在宿主对话中使用。网页内生成建议请选择 Codex。';
@@ -1460,15 +1496,18 @@ function configureResearchForm(view) {
   $('platform-research-status').textContent = '';
   $('research-host-status').textContent = view === 'tiktok_shop'
     ? '正在检查本机 Codex 的 FastMoss 连接…'
-    : '当前没有 LinkFox 免密钥连接，已有报告仍可查看。';
+    : '正在检查 LinkFox 连接…';
 }
 
 async function loadFastMossConnection() {
   let message;
   try {
-    const result = await api('/api/assistant-host/fastmoss');
+    const connection = await projectData('/api/direct-research/connection');
+    const result = connection.fastmoss ? { ok: true, data: { state: 'key' } } : await api('/api/assistant-host/fastmoss');
     if (!result.ok) throw new Error();
     message = {
+      key: 'FastMoss API Key 已配置。查询权限以实际查询为准。',
+      workbuddy: '可在 WorkBuddy 查询并回传，或配置 API Key 后直查。',
       registered: '本机 Codex 已登记 FastMoss。查询时使用现有 OAuth 授权。',
       missing: '本机 Codex 尚未登记 FastMoss。请按 OAuth 授权说明配置。',
       unavailable: '暂时无法检查本机 Codex，请确认 Codex CLI 可用。',
@@ -1625,18 +1664,53 @@ function bind() {
   });
   $('check-fastmoss-connection').addEventListener('click', loadFastMossConnection);
   $('check-linkfox-connection').addEventListener('click', checkLinkFoxConnection);
+  for (const provider of ['linkfox', 'fastmoss']) {
+    const status = $(`${provider}-connection`);
+    $(`${provider}-key-form`).addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const input = $(`${provider}-api-key`);
+      try {
+        await projectData('/api/direct-research/connection', { provider, key: input.value });
+        input.value = '';
+        status.textContent = 'API Key 已应用。查询权限以实际查询为准。';
+      } catch (error) { status.textContent = error.message; }
+    });
+    $(`test-${provider}-api`).addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      status.textContent = '正在测试查询…';
+      try {
+        const result = await projectData('/api/direct-research/test', { provider });
+        status.textContent = `测试完成，返回 ${result.count} 条商品。`;
+      } catch (error) { status.textContent = error.message; }
+      finally { button.disabled = false; }
+    });
+  }
+  for (const button of document.querySelectorAll<HTMLButtonElement>('[data-install-skill]')) {
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      const status = $('skill-install-status');
+      try {
+        const result = await post('/api/assistant-host/install-skill', { host: button.dataset.installSkill });
+        status.textContent = result.ok ? 'Skill 已安装。' : [result.message, result.hint].filter(Boolean).join('。');
+      } catch (error) { status.textContent = error.message; }
+      finally { button.disabled = false; }
+    });
+  }
   $('platform-research-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
     const fields = new FormData(form);
     const platform = form.dataset.platform;
-    if (platform !== 'tiktok_shop') return;
+    if (!Object.hasOwn(directMarkets, platform)) return;
     const status = $('platform-research-status');
     const submit = form.querySelector('button[type=submit]');
     submit.disabled = true;
-    status.textContent = '正在后台查询 FastMoss，可能需要几分钟…';
+    status.textContent = '正在查询商品…';
     try {
-      const result = await post('/api/host-research/search', {
+      const connection = await projectData('/api/direct-research/connection');
+      const route = platform === 'tiktok_shop' && !connection.fastmoss ? '/api/host-research/search' : '/api/direct-research/search';
+      const result = await post(route, {
         platform, market: fields.get('market'), query: fields.get('query'), limit: Number(fields.get('limit')),
       });
       if (workspaceView !== platform) return;
@@ -1645,7 +1719,7 @@ function bind() {
       status.textContent = `本轮找到并保存了 ${result.data.items.length} 条商品。`;
       await loadProviderReports(result.data.provider, result.data.id);
     } catch (error) { if (workspaceView === platform) status.textContent = error.message || '查询未完成'; }
-    finally { submit.disabled = form.dataset.platform !== 'tiktok_shop'; }
+    finally { if (workspaceView === platform) submit.disabled = false; }
   });
 
   for (const view of ['config', 'workbench']) {
@@ -1665,16 +1739,22 @@ function bind() {
   });
   for (const node of document.querySelectorAll('input[name="analysis-mode"]')) {
     node.addEventListener('change', async (e) => {
-      const r = await post('/api/settings', { analysis_mode: e.target.value });
-      if (r.ok) { analysisMode = r.data.mode; renderAnalysisMode(); }
-      report(r);
+      const radios = document.querySelectorAll<HTMLInputElement>('input[name="analysis-mode"]');
+      radios.forEach((radio) => { radio.disabled = true; });
+      try {
+        const result = await post('/api/settings', { analysis_mode: e.target.value });
+        if (result.ok) analysisMode = result.data.mode;
+        report(result);
+      } catch { toast('暂时无法保存分析方式', { error: true }); }
+      finally { renderAnalysisMode(); radios.forEach((radio) => { radio.disabled = false; }); }
     });
   }
 
   $('auth-alert-go').addEventListener('click', async () => {
     switchTab('config');
     await loadSites();
-    const row = document.querySelector('.site-row.attention');
+    const site = $('auth-alert-go').dataset.site;
+    const row = site ? $(`site-row-${site}`) : document.querySelector('.site-row.attention');
     if (row) { row.scrollIntoView({ block: 'center' }); row.focus(); }
     toast('已到配置页，点该站的「重新登录授权」即可');
   });

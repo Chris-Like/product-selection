@@ -49,7 +49,7 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
       : analysis.set(`decision-checklist:${record.id}`, record);
   }
   async function falsification(batchId) {
-    if (!counterexample || (await runs.find(batchId)).data?.deleted_at) return null;
+    if (!counterexample || /^(retail-import|provider-report):/u.test(batchId) || (await runs.find(batchId)).data?.deleted_at) return null;
     const result = await counterexample(batchId);
     if (!result.ok) return null;
     const { falsifier, assessment, observations } = result.data;
@@ -59,6 +59,21 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
       ? { text: falsifier.text, source: 'local_template', is_estimate: true } : null };
   }
   async function observation(ref) {
+    const reportRef = /^(retail-import|provider-report):(.+)$/u.exec(ref.batchId);
+    if (reportRef) {
+      const [, kind, reportId] = reportRef;
+      const report = (await analysis.get(`provider-research:${reportId}`)).data;
+      const allowed = kind === 'retail-import' ? report?.provider === 'retail_csv'
+        : ['linkfox', 'fastmoss', 'retail_web', 'taobao_alliance'].includes(report?.provider);
+      if (!allowed || !/^item:[1-9]\d*$/u.test(ref.snapshotId)) return null;
+      const item = report.items[Number(ref.snapshotId.slice(5)) - 1];
+      if (!item?.url) return null;
+      return { title: item.title, keyword: report.query, url: item.url, site: report.platform,
+        thumbnail: item.thumbnail, image_url: item.image_url,
+        price: item.price, currency: item.currency, priceType: item.price_type, spec: item.spec,
+        observedAt: item.observed_at || report.window, source: report.tool,
+        ...(kind === 'provider-report' && { shop: item.supplier, minimumOrder: item.minimumOrder, unit: item.unit, tiers: item.tiers }) };
+    }
     const run = (await runs.find(ref.batchId)).data;
     if (run?.deleted_at) return null;
     const rows = (await snapshots.findByBatch(ref.batchId)).data || [];
@@ -66,6 +81,7 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
     if (!row) return null;
     const keyword = run?.plan_units?.find((unit) => unit.query_id === row.query_id)?.keyword;
     return { title: row.title, keyword, url: row.source_url, shop: row.shop_name || row.shop, site: row.site_id || row.channel || row.platform,
+      thumbnail: row.thumbnail, image_url: row.image_url,
       price: row.price, priceType: row.price_type, pageKind: row.page_kind, spec: row.spec, observedAt: row.as_of };
   }
 
@@ -134,13 +150,18 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
   }
 
   const inFlight = new Map();
-  async function auditRetail(input) {
+  async function auditRetail(input, fetchDetail?) {
     const ref = { batchId: clean(input.batchId, 180), snapshotId: clean(input.snapshotId, 180) };
     if (!ref.batchId || !ref.snapshotId) return unknown('请选择可查看的商品观察');
     const source = await observation(ref);
     if (!source) return unknown('原观察不可见，请从商品明细重新选择');
     const searchCard = source.site === 'taobao' && source.pageKind === 'PG-2';
-    return ok({ source, priceBasis: searchCard ? '淘宝搜索页展示价（整数部分）' : source.priceType || '采集展示价',
+    let detail;
+    if (input.fetchDetail === true && fetchDetail && ['taobao', 'tmall'].includes(source.site) && source.url) {
+      try { detail = await fetchDetail(source.url); }
+      catch { detail = { message: '商品原页暂不可读取，已保留现有字段。' }; }
+    }
+    return ok({ source, detail, priceBasis: searchCard ? '淘宝搜索页展示价（整数部分）' : source.priceType || '采集展示价',
       pending: [...(!source.spec ? ['实际商品规格'] : []), '同规格零售价'] });
   }
 
@@ -175,8 +196,18 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
   async function list() {
     const result = await analysis.list('decision-checklist:');
     if (!result.ok) return result;
-    const records = result.data.map(({ value }) => value).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    const records = result.data.map(({ value }) => value).filter((record) => !record.deleted_at).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
     return ok(await Promise.all(records.map(withEvidence)));
+  }
+
+  async function remove(input = {}) {
+    const id = clean(input.id, 64);
+    const key = `decision-checklist:${id}`;
+    const record = (await analysis.get(key)).data;
+    if (!record || record.deleted_at || record.version !== input.expectedVersion) {
+      return err('STALE_WRITE', '清单已变化或已删除', '刷新后查看最新记录');
+    }
+    return persistChecklist({ ...record, version: record.version + 1, deleted_at: new Date().toISOString() }, record.version);
   }
 
   async function save(input = {}) {
@@ -186,7 +217,7 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
     if (typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) return unknown('清单标识无效');
     const key = `decision-checklist:${id}`;
     const existing = (await analysis.get(key)).data;
-    if ((existing?.version || 0) !== input.expectedVersion || (input.id && !existing)) {
+    if (existing?.deleted_at || (existing?.version || 0) !== input.expectedVersion || (input.id && !existing)) {
       return err('STALE_WRITE', '清单已变化', '刷新后查看最新记录');
     }
     const market = clean(input.market, 32).toUpperCase();
@@ -214,7 +245,11 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
     const dismissed = input.dismissedStopDrafts ?? existing?.dismissed_stop_drafts;
     if (dismissed != null && !Array.isArray(dismissed)) return unknown('停止条件草稿状态无效');
     const dismissedStopDrafts = [...new Set((dismissed || []).filter((id) => evidenceBatches.has(id)))];
+    const requestedSession = clean(input.assistantSessionId, 180);
+    const assistantSessionId = existing?.assistant_session_id || (!existing && requestedSession &&
+      (await analysis.get(`session:${requestedSession}`)).data?.session_id === requestedSession ? requestedSession : undefined);
     const record = {
+      ...(assistantSessionId && { assistant_session_id: assistantSessionId }),
       id, version: (existing?.version || 0) + 1, title, platform: input.platform, market,
       ...(batchId && { batch_id: batchId }),
       ...(dismissedStopDrafts.length && { dismissed_stop_drafts: dismissedStopDrafts }),
@@ -253,6 +288,7 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
     if (typeof input.id !== 'string' || !/^[0-9a-f-]{36}$/i.test(input.id)) return unknown('清单标识无效');
     const key = `decision-checklist:${input.id}`;
     const record = (await analysis.get(key)).data;
+    if (record?.deleted_at) return err('STALE_WRITE', '清单已删除', '刷新后查看最新记录');
     const requestId = input.requestId || input.commandId;
     if (requestId != null && (typeof requestId !== 'string' || requestId.length > 160)) return unknown('请求标识无效');
     const signature = decisionRequestSignature(input);
@@ -304,5 +340,5 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
     if (!written.ok) return written;
     return ok(await withEvidence(updated));
   }
-  return { list, save, updateDecisionLayer, source1688, auditRetail, suggestAudit, falsification };
+  return { list, save, remove, updateDecisionLayer, source1688, auditRetail, suggestAudit, falsification };
 }

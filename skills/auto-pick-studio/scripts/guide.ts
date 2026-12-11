@@ -4,6 +4,8 @@
  *   node --import tsx scripts/guide.ts start direction_validation
  *   node --import tsx scripts/guide.ts next
  *   node --import tsx scripts/guide.ts readiness
+ *   node --import tsx scripts/guide.ts guide-materials [siteId]
+ *   node --import tsx scripts/guide.ts guide-candidates <JSON 文件>
  *   node --import tsx scripts/guide.ts session <sessionId>
  *   node --import tsx scripts/guide.ts question <sessionId> <version> <field> <question> [why]
  *   node --import tsx scripts/guide.ts answer <sessionId> <version> <answer>
@@ -48,7 +50,7 @@ async function request(method, pathname, body) {
   }
   if (command === 'readiness' || data?.setup) {
     const setup = data.setup || data;
-    if (!setup.ready) setup.setup_url = `http://127.0.0.1:${b.port}/?view=config&site=${encodeURIComponent(setup.site_id)}`;
+    if (!setup.ready) setup.setup_url = `http://127.0.0.1:${b.port}/?view=config${setup.site_id ? `&site=${encodeURIComponent(setup.site_id)}` : '#analysis-settings'}`;
   }
   if (['confirm-and-capture', 'session'].includes(command) && data?.run?.batch_id) {
     data.results_url = `http://127.0.0.1:${b.port}/?batch=${encodeURIComponent(data.run.batch_id)}#results`;
@@ -109,6 +111,12 @@ try {
       action: command === 'skip' ? 'answer' : 'scope', expectedVersion: Number(version),
       ...(command === 'skip' ? { skip: true } : { targetSite, queries: words.split('|'), controlQuery }),
     });
+  } else if (command === 'guide-materials') {
+    await request('GET', `/api/intent/guide?siteId=${encodeURIComponent(args[0] || 'taobao')}`);
+  } else if (command === 'guide-candidates') {
+    if (!args[0]) throw new Error('用法：guide-candidates <JSON 文件>');
+    const payload = JSON.parse((await fs.readFile(args[0], 'utf8')).replace(/^\uFEFF/u, ''));
+    await request('POST', '/api/intent/guide/candidates', payload);
   } else if (command === 'stage-json') {
     const [sessionId, version, filename] = args;
     if (!sessionId || !version || !filename) throw new Error('用法：stage-json <sessionId> <version> <JSON 文件>');

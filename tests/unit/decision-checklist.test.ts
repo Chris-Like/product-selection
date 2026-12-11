@@ -3,6 +3,7 @@ import test from 'node:test';
 import { createDecisionChecklist } from '../../app/core/service/decision-checklist.ts';
 import { createAnalysisService } from '../../app/core/service/analysis.service.ts';
 import { ok } from '../../app/core/shared/result.ts';
+import { createProviderResearch, providerReportInput } from '../../app/core/service/provider-research.ts';
 import { directionSignal } from '../../app/core/service/decision-layer.ts';
 
 const memory = (initial) => {
@@ -113,4 +114,43 @@ test('反例只接受本轮条件和样本引用，证据不足不要求虚构�
   assert.equal((await service.saveCounterexample({ ...input, status: 'insufficient' })).code, 'STALE_WRITE');
   assert.equal((await service.saveCounterexample({ ...input, expectedVersion: 1, status: 'insufficient' })).ok, true);
   assert.equal((await service.saveCounterexample({ batchId: 'batch-b', expectedVersion: 0, falsifierId: null, status: 'no_falsifier' })).ok, true);
+});
+
+test('商品图随报告保存，加入清单后从来源回读', async () => {
+  const analysis = memory([]);
+  const reports = createProviderResearch(analysis);
+  const service = createDecisionChecklist(analysis, { findByBatch: async () => ok([]) }, { find: async () => ok(null) });
+  for (const [provider, platform] of [['linkfox', '1688'], ['linkfox', 'amazon'], ['linkfox', 'ozon'],
+    ['fastmoss', 'tiktok_shop'], ['retail_web', 'douyin']]) {
+    const image = 'https://cdn.example.com/product.jpg';
+    const report = await reports.save(providerReportInput({
+      provider, platform, market: 'CN', query: '支架', tool: '测试来源', window: '2026-12-10',
+      items: [{ title: '支架', url: 'https://example.com/product/1', image_url: image }],
+    }));
+    assert.equal(report.ok, true);
+    assert.equal(report.data.items[0].image_url, image);
+    const saved = await service.save({ title: '支架', platform: '', expectedVersion: 0,
+      candidates: [{ batchId: `provider-report:${report.data.id}`, snapshotId: 'item:1' }] });
+    assert.equal(saved.ok, true);
+    assert.equal(saved.data.candidates[0].observation.image_url, image);
+  }
+});
+
+test('从助手进入的核对清单保存轮次关联，编辑时保留', async () => {
+  const sessionId = 'session:fixture';
+  const analysis = memory([[`session:${sessionId}`, { session_id: sessionId }]]);
+  const service = createDecisionChecklist(analysis, { findByBatch: async () => ok([]) }, { find: async () => ok(null) });
+  const saved = await service.save({ title: '支架', platform: '', expectedVersion: 0, assistantSessionId: sessionId });
+  assert.equal(saved.data.assistant_session_id, sessionId);
+  const updated = await service.save({ id: saved.data.id, title: '修订支架', platform: '', expectedVersion: 1 });
+  assert.equal(updated.data.assistant_session_id, sessionId);
+});
+
+test('删除清单校验版本，删除后隐藏且拒绝继续编辑', async () => {
+  const service = createDecisionChecklist(memory([]), { findByBatch: async () => ok([]) }, { find: async () => ok(null) });
+  const { data: saved } = await service.save({ title: '已保存商品', platform: '', expectedVersion: 0 });
+  assert.equal((await service.remove({ id: saved.id, expectedVersion: 0 })).ok, false);
+  assert.equal((await service.remove({ id: saved.id, expectedVersion: 1 })).ok, true);
+  assert.equal((await service.list()).data.length, 0);
+  assert.equal((await service.save({ id: saved.id, title: '已删除商品', platform: '', expectedVersion: 2 })).ok, false);
 });

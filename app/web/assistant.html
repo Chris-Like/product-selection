@@ -11,6 +11,7 @@
     <nav class="tabs assistant-nav" aria-label="选品台导航">
       <span class="app-brand"><span aria-hidden="true" class="app-mark"></span>选品台</span>
       <span class="tab active" aria-current="page">智能选品助手</span>
+      <a class="tab" href="/#saved-checklists">已保存的核对清单</a>
       <a id="assistant-workbench" class="tab" href="/">专业工作台</a>
       <a id="assistant-settings" class="tab" href="/?view=config">基础配置</a>
       <a class="tab profile-nav" href="/#profile">个人中心</a>
@@ -36,7 +37,14 @@
       <div id="guide-body"></div>
       <p id="guide-message" class="hint" role="status"></p>
     </section>
-    <section id="guide-platform-results" class="card" aria-label="其他平台结果" hidden></section>
+    <section id="guide-round" class="card" aria-labelledby="guide-round-title" hidden>
+      <h2 id="guide-round-title">本轮查询总览</h2>
+      <ul id="guide-round-platforms" class="list"></ul>
+      <h3>本轮已保存的核对清单</h3>
+      <div id="guide-round-checklists" class="list"></div>
+      <a href="/#saved-checklists">查看全部已保存清单</a>
+    </section>
+    <section id="guide-platform-results" class="card" aria-labelledby="platform-results-title" hidden></section>
     <section class="card" id="demand-hint">
       <h2>想知道有没有人吐槽？</h2>
       <p class="hint">在对话里直接说一句话，例如：「搜搜薄桌板理线有没有人抱怨」。我会去看公开网页上的真人抱怨，整理好放到「专业工作台 · 选品任务」顶部。</p>

@@ -7,7 +7,7 @@ test('1688 保留供应商、阶梯价和起批量，按真实商品链接回填
   const api = createDirectResearch({ env: {}, fetcher: async (url, init) => {
     calls.push([url, JSON.parse(init.body)]);
     return new Response(JSON.stringify({ total: 2, products: [
-      { offerId: '123456789', title: '增高架', company: '样本店', price: 18, quantityBegin: 3, unit: '件', quantityPrices: '3–9 件 18 元' },
+      { offerId: '123456789', title: '增高架', company: '样本店', price: 18, quantityBegin: 3, unit: '件', quantityPrices: '3–9 件 18 元', imageUrl: '//img.alicdn.com/product.jpg' },
       { title: '链接不可核验', asinUrl: 'https://example.org/' },
     ] }));
   } });
@@ -17,7 +17,7 @@ test('1688 保留供应商、阶梯价和起批量，按真实商品链接回填
   const result = (await api.search1688('电脑增高架')).data;
   assert.deepEqual(calls, [['https://tool-gateway.linkfox.com/dld/productSearch', { keyWord: '电脑增高架', pageIndex: 1, pageSize: 10 }]]);
   assert.deepEqual(result.items, [{ id: '123456789', url: 'https://detail.1688.com/offer/123456789.html',
-    title: '增高架', supplier: '样本店', price: 18, currency: 'CNY', minimumOrder: 3, unit: '件',
+    title: '增高架', image_url: 'https://img.alicdn.com/product.jpg', supplier: '样本店', price: 18, currency: 'CNY', minimumOrder: 3, unit: '件',
     tiers: '3–9 件 18 元', sampleFee: null, shipping: null, match: '规格待核对' }]);
 });
 

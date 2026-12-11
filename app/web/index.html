@@ -27,6 +27,7 @@
       <span class="workspace-nav-label nav-group-primary">选品流程</span>
       <a href="#tasks" data-workspace-link="tasks" aria-current="page">选品任务</a>
       <a href="#results" data-workspace-link="results">商品结果</a>
+      <a href="#saved-checklists" data-workspace-link="saved-checklists">已保存的核对清单</a>
       <a href="#checklists" data-workspace-link="checklists">选品核对清单</a>
       <a href="#todos" data-workspace-link="todos">待办列表</a>
       <span class="workspace-nav-label">平台数据</span>
@@ -55,7 +56,7 @@
       <div id="config" class="card">
         <h2>国内平台登录</h2>
         <p class="hint">状态来自本机登录记录和平台最近一次明确返回。已保存的登录态仍可能被平台撤销。</p>
-        <p class="hint">在打开的平台页面登录或扫码。各平台的登录态分别保存在本机。</p>
+        <p class="hint">在打开的平台窗口扫码，并等页面完成登录或人工验证，再点「确认已登录」。各平台的登录态分别保存在本机。</p>
         <div id="site-list" class="list"></div>
         <div class="inline-actions">
           <span class="footnote">登录态只存本机 playwright/.auth/，不入库、不上传；登录过期时工作台会提示回到这里重新授权。</span>
@@ -68,14 +69,26 @@
         <h3>LinkFox</h3>
         <p id="linkfox-connection" role="status"></p>
         <p class="hint">1688、亚马逊和 Ozon 的站内直查需要本机服务获得 LinkFox 凭据。Codex 的登录状态和 1688 网页登录状态分别属于各自的服务。<a href="https://wiki.linkfox.com/integrations/codex" target="_blank" rel="noopener noreferrer">LinkFox 接入说明</a></p>
-        <button id="check-linkfox-connection" class="ghost" type="button">检查 LinkFox 连接</button>
+        <form id="linkfox-key-form" class="inline-actions">
+          <label for="linkfox-api-key">LinkFox API Key</label>
+          <input id="linkfox-api-key" name="apiKey" type="password" maxlength="1024" autocomplete="off" spellcheck="false" required>
+          <button type="submit">应用 API Key</button>
+          <button id="check-linkfox-connection" class="ghost" type="button">检查 LinkFox 连接</button>
+          <button id="test-linkfox-api" class="ghost" type="button">测试 1688 查询</button>
+        </form>
+        <p class="footnote">在此应用的 Key 仅在本次服务运行期间有效。需要重启后继续使用时，可设置环境变量 LINKFOX_AGENT_API_KEY。</p>
         <h3>FastMoss</h3>
         <p class="hint">查 TikTok Shop 的热销商品和趋势。</p>
         <p id="fastmoss-connection" role="status"></p>
-        <div class="inline-actions">
+        <form id="fastmoss-key-form" class="inline-actions">
+          <label for="fastmoss-api-key">FastMoss API Key</label>
+          <input id="fastmoss-api-key" name="apiKey" type="password" maxlength="1024" autocomplete="off" spellcheck="false" required>
+          <button type="submit">应用 API Key</button>
           <button id="check-fastmoss-connection" class="ghost" type="button">检查 FastMoss 连接</button>
+          <button id="test-fastmoss-api" class="ghost" type="button">测试 TikTok Shop 查询</button>
           <a href="https://developers.fastmoss.com/zh/docs/mcp/setup.html" target="_blank" rel="noopener noreferrer">OAuth 授权说明</a>
-        </div>
+        </form>
+        <p class="footnote">页面应用的 Key 仅在本次服务运行期间有效。重启后继续使用可设置 AUTO_PICK_FASTMOSS_API_KEY。</p>
         <h3>淘宝联盟</h3>
         <p id="retail-api-state" role="status"></p>
         <p class="hint">在服务进程中设置 AUTO_PICK_TBK_APP_KEY、AUTO_PICK_TBK_APP_SECRET、AUTO_PICK_TBK_SESSION、AUTO_PICK_TBK_ADZONE_ID 后重启选品台。</p>
@@ -91,8 +104,23 @@
         </div>
         <div class="inline-actions">
           <label for="assistant-host">智能选品助手使用</label>
-          <select id="assistant-host" disabled><option value="codex">Codex</option><option value="workbuddy">WorkBuddy</option></select>
+          <select id="assistant-host" disabled>
+            <option value="auto">自动（按启动环境）</option>
+            <option value="codex">Codex</option>
+            <option value="workbuddy">WorkBuddy</option>
+          </select>
           <span id="assistant-host-status" class="footnote" role="status"></span>
+        </div>
+        <div class="inline-actions">
+          <button type="button" data-install-skill="codex">一键导入 Skill 到 Codex</button>
+          <button type="button" data-install-skill="workbuddy">一键导入 Skill 到 WorkBuddy</button>
+          <span id="skill-install-status" class="footnote" role="status"></span>
+        </div>
+        <div id="assistant-install" class="inline-actions" hidden>
+          <a id="assistant-install-link" class="host-launch" target="_blank" rel="noopener noreferrer"></a>
+          <button id="assistant-install-copy" type="button" class="ghost">复制安装命令</button>
+          <code id="assistant-install-command" class="footnote"></code>
+          <span id="assistant-install-status" class="footnote" role="status"></span>
         </div>
         <div class="inline-actions">
           <button id="check-assistant-connection" type="button" class="ghost" disabled>检测 AI 连接</button>
@@ -119,6 +147,7 @@
 
     <section id="panel-workbench" class="panel" aria-labelledby="tab-workbench">
       <section id="selection-profile" class="card" data-workspace-view="profile" hidden></section>
+      <section id="saved-checklists" class="card" data-workspace-view="saved-checklists" tabindex="-1" hidden></section>
       <section id="decision-checklists" class="card" data-workspace-view="checklists" hidden></section>
       <section class="card" data-workspace-view="todos" hidden>
         <form id="todo-form" class="inline-actions">
@@ -269,7 +298,7 @@
           <div class="inline-actions"><button>查询国内商品</button></div>
         </form>
         </div>
-        <h3>Excel 导入</h3>
+        <h3 id="retail-import-heading" tabindex="-1">Excel 导入</h3>
         <p><a href="/retail-template.xlsx" download="选品导入模板.xlsx">下载 Excel 模板</a></p>
         <p class="hint">填写标题以及链接或 ID。价格可留空，长 ID 请使用文本格式。每次最多上传 50 行。</p>
         <form id="retail-import-form" class="professional-plan-form">
@@ -293,7 +322,7 @@
           <label>最多查看<select name="limit"><option value="10">10 个商品</option><option value="20">20 个商品</option></select></label>
           <div class="inline-actions">
             <button type="submit">查商品</button>
-            <a href="#config" data-workspace-link="config">配置数据连接</a>
+            <a href="/?view=config#connections">配置数据连接</a>
           </div>
           <p id="platform-research-status" class="hint" role="status"></p>
         </form>

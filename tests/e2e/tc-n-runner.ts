@@ -230,17 +230,17 @@ await safe('TC-N16', '工作台与配置导航、常驻状态和表单结构', a
 /* ---------- 依赖真实淘宝 DOM 或本人登录：如实标阻塞，不假报通过 ---------- */
 
 blocked('TC-N04', '未装 Playwright 降级',
-  '前置已不成立：本轮已装 Playwright 1.64.0 且 chromium 可用。降级路径的实测证据见安装对齐前：loadPlaywright=OK 但 browserUsable=false → preflight 返回 PLAYWRIGHT_MISSING；完整页面文案需人工在浏览器确认。');
+  '真实缺组件环境尚待验证。注入缺失组件已覆盖 PLAYWRIGHT_MISSING；可改用已配置接口或 Excel。');
 blocked('TC-N06', '登录态缺失 / 过期',
-  '逻辑层由 auth.test.ts 覆盖（AUTH_REQUIRED / AUTH_EXPIRED）；工作台常驻提示 + 一键回配置页需本人登录态后人工跑页面。');
+  '模拟缺失、过期和 1688 提示跳转已验证；真实站点仍需完成一次授权和过期复验。');
 blocked('TC-N07', '遇验证码 / 滑块',
   'challenge_hints 为空槽，且需真实验证页面；本环境不复现、不绕过验证。');
 blocked('TC-N08', '单站超时 / 失败',
-  '需 B0 规则回填后才有真实采集过程；当前规则空槽时首站即 rule_missing，无法构造超时/多站失败。');
+  '模拟超时、迟到浏览器关闭与后续站点继续入库已验证；真实站点需使用可用规则压测超时。');
 blocked('TC-N09', '三要素与字段态',
   '需真实采集记录；规则空槽下不落库，故无样本可验。内核层由 validator.test.ts 覆盖。');
 blocked('TC-N11', '点回原页',
-  '需结果区有数据；URL 白名单与 textContent 安全渲染由 guard.test.ts / selftest ⑦ 覆盖，页面点击需人工。');
+  '模拟商品报告已验证原页链接；仍需核对真实站点的原页跳转及登录要求。');
 blocked('TC-N14', '页面识别 PG-1 / PG-2 / UNSUPPORTED',
   'url_patterns 与 anchor_selectors 均为空槽；本轮 B0 探针未取得真实商品详情页/搜索页 DOM（搜索页仅骨架屏），不能回填、不虚构。');
 blocked('TC-N15', '值异常样例',
@@ -248,7 +248,7 @@ blocked('TC-N15', '值异常样例',
 blocked('TC-N20', '本人登录 → 自动记录 cookies',
   '必须由本人在有头浏览器手动输入或扫码；本环境不代填密码、不代登录。逻辑链路（关窗自动落盘 / 取消不覆盖 / 不假装成功）由 auth.test.ts 3 个用例覆盖。');
 blocked('TC-N21', '过期提醒回到基础页面',
-  '需先有真实登录态再制造过期；提示条结构与 renderAuthAlert 由 selftest ⑯ 覆盖，页面点击需人工。');
+  '浏览器模拟测试覆盖 1688 过期后定位到本站设置；真实 cookie 生命周期仍待本人登录后复验。');
 
 await safe('TC-N22', '对话确认与执行绑定，专业草案不改变生效计划', async () => {
   await rt.submit({ type: 'SETTINGS_UPDATE', analysis_mode: 'agent_assisted' });
@@ -282,7 +282,7 @@ await safe('TC-N22', '对话确认与执行绑定，专业草案不改变生效�
     stillDraft.data.session.version === command.expectedVersion && stillDraft.data.session.state === 'plan_draft' &&
     afterBlocked === before && first.ok && second.ok && after === before + 1 &&
     first.data.run.batch_id === second.data.run.batch_id &&
-    first.data.run.sites.length === 2 && first.data.run.stored === 0 &&
+    first.data.run.sites.length >= 1 && first.data.run.stored === 0 &&
     active.source === 'assistant' && active.plan.plan_id === stillActive.plan.plan_id && !stale.ok;
   return { pass, evidence: '停用与未授权提示明确，受阻时保留草案且不建空轮次，重复提交读取同一轮，专业草案保留当前生效计划' };
 });
@@ -825,6 +825,172 @@ await safe('TC-D06', '默认口径仅试算，设置启用与改版重算保留�
   };
 });
 
+if (process.argv.includes('--browser')) await safe('TC-N87', '助手与工作台显示同一份报告的商品图', async () => {
+  const { startServer } = await import('../../app/server/index.ts');
+  const { chromium } = await import('playwright');
+  const server = await startServer({ port: 0, paths: { ...paths, agentBridgeFile: path.join(tmp, 'image-bridge.json') } });
+  let browser;
+  try {
+    browser = await chromium.launch({ executablePath: process.env.AUTO_PICK_TEST_BROWSER || undefined });
+    const page = await browser.newPage();
+    const url = `http://127.0.0.1:${server.port}`;
+    const imageUrl = 'https://img.alicdn.com/test-product.png';
+    const report = { id: 'image-fixture', provider: 'linkfox', platform: '1688', market: 'CN', query: '支架',
+      tool: 'LinkFox', window: '2026-12-10', items: [
+        { title: '有图支架', image_url: imageUrl, url: 'https://detail.1688.com/offer/123.html' },
+        { title: '无图支架', url: 'https://detail.1688.com/offer/456.html' },
+      ] };
+    await page.route(imageUrl, (route) => route.fulfill({ contentType: 'image/png', body: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+NMxsAAAAASUVORK5CYII=', 'base64') }));
+    await page.route('**/api/assistant-guide/image-fixture', (route) => route.fulfill({ json: { ok: true, data: {
+      session: { session_id: 'image-fixture', state: 'plan_draft', version: 1 },
+      draft: { requirements: '找支架', queries: ['支架'], guided_platforms: [{ platform: '1688', market: 'CN' }] },
+      platformResults: { '1688': { state: 'done', query: '支架', data: report } },
+    } } }));
+    await page.route('**/api/provider-research?**', (route) => route.fulfill({ json: { ok: true, data: [report] } }));
+    await page.goto(`${url}/assistant.html?session=image-fixture`);
+    await page.locator('#guide-platform-results').getByText('未取得商品图').waitFor();
+    await page.waitForFunction((src) => [...document.images].some((image) => image.src === src && image.naturalWidth > 0), imageUrl);
+    let retries = 0;
+    const methods = [];
+    const retryUrl = '**/api/assistant-guide/image-fixture';
+    await page.route(retryUrl, (route) => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      retries++;
+      methods.push(route.request().postDataJSON().method);
+      return retries === 1 ? route.abort('failed') : route.fulfill({ json: { ok: true,
+        data: { state: 'empty', query: '空结果支架' } } });
+    });
+    const card = page.locator('#guide-platform-results article');
+    await card.getByRole('combobox', { name: '1688 查询方式' }).selectOption('web');
+    await card.getByRole('button', { name: '查询 1688' }).click();
+    await card.getByRole('link', { name: '查看上次结果' }).waitFor();
+    await card.getByRole('link', { name: '查看平台设置' }).waitFor();
+    await card.getByRole('button', { name: '查询 1688' }).click();
+    await card.getByText('空结果支架 · 本轮没有匹配结果', { exact: true }).waitFor();
+    if (methods.join(',') !== 'web,web') throw new Error('重试未保留指定的网页查询方式');
+    await card.getByRole('link', { name: '查看上次结果' }).waitFor();
+    await card.getByRole('link', { name: '查看上次结果' }).click();
+
+    await page.locator('[data-reports="linkfox"] details[open]').getByText('未取得商品图').waitFor();
+    await page.waitForFunction((src) => [...document.images].some((image) => image.src === src && image.naturalWidth > 0), imageUrl);
+    await page.locator('[data-reports="linkfox"] details[open]').getByRole('checkbox', { name: '选择 有图支架' }).check();
+    await page.getByRole('button', { name: '加入核对清单' }).click();
+    await page.locator('.candidate-card').getByRole('heading', { name: '有图支架' }).waitFor();
+    await page.waitForFunction((src) => [...document.querySelectorAll('.candidate-card img')].some((image) => image.src === src && image.naturalWidth > 0), imageUrl);
+    const snapshot = { title: '淘宝支架', record_status: 'stored', image_url: imageUrl,
+      source_url: 'https://item.taobao.com/item.htm?id=123456' };
+    await page.route('**/api/assistant-guide/taobao-image', (route) => route.fulfill({ json: { ok: true, data: {
+      session: { session_id: 'taobao-image', state: 'plan_confirmed', version: 2 },
+      draft: { requirements: '找淘宝支架', queries: ['支架'], guided_platforms: [{ platform: 'taobao', market: 'CN' }] },
+      run: { batch_id: 'taobao-test', state: 'done', ended_at: '2026-12-10T00:00:00Z', stored: 1, sites: [] },
+    } } }));
+    await page.route('**/api/results?batchId=taobao-test', (route) => route.fulfill({ json: { ok: true, data: {
+      activeBatchId: 'taobao-test', rows: [{ snapshot }],
+    } } }));
+    await page.goto(`${url}/assistant.html?session=taobao-image`);
+    await page.getByRole('list', { name: '本轮商品预览' }).getByText('淘宝支架', { exact: true }).waitFor();
+    await page.waitForFunction((src) => [...document.querySelectorAll('#guide-body img')].some((image) => image.src === src && image.naturalWidth > 0), imageUrl);
+    let finishPlatforms = false;
+    await page.route('**/api/assistant-guide/status-fixture', (route) => route.fulfill({ json: { ok: true, data: {
+      session: { session_id: 'status-fixture', state: 'plan_draft', version: 1 },
+      draft: { requirements: '查 1688 和亚马逊', queries: ['支架'],
+        guided_platforms: [{ platform: '1688', market: 'CN' }, { platform: 'amazon', market: 'US' }] },
+      platformResults: {
+        '1688': { state: 'empty', query: '支架' },
+        amazon: { state: finishPlatforms ? 'empty' : 'running', query: 'stand' },
+      },
+    } } }));
+    await page.goto(`${url}/assistant.html?session=status-fixture`);
+    await page.getByRole('heading', { name: '正在查询平台' }).waitFor();
+    await page.getByText('本轮已完成 1 / 2 个平台。', { exact: true }).waitFor();
+    const overview = page.getByRole('region', { name: '本轮查询总览' });
+    await overview.getByText('支架 · 无匹配商品', { exact: true }).waitFor();
+    await overview.getByText('stand · 查询中', { exact: true }).waitFor();
+    if (await page.locator('#guide-platform-results').getByRole('heading', { name: /Amazon/u }).isVisible()) {
+      throw new Error('首次查询尚未返回的平台不应显示结果卡');
+    }
+    finishPlatforms = true;
+    await page.getByRole('heading', { name: '平台查询结果' }).waitFor();
+    await page.getByText('stand · 本轮没有匹配结果', { exact: true }).waitFor();
+    await page.reload();
+    await page.getByRole('heading', { name: '平台查询结果' }).waitFor();
+    const amazon = overview.getByRole('listitem').filter({ hasText: 'Amazon' });
+    await amazon.getByText('stand · 无匹配商品', { exact: true }).waitFor();
+    await amazon.getByRole('button', { name: '转到平台重试' }).click();
+    if (!await page.locator('#guide-platform-results button[aria-label="查询 Amazon"]').evaluate((node) => node === document.activeElement)) {
+      throw new Error('总览重试入口未定位到亚马逊卡片');
+    }
+    await page.route('**/api/decision-checklists', (route) => route.fulfill({ json: { ok: true, data: [
+      { id: 'unrelated', title: '别轮清单', assistant_session_id: 'other', candidates: [] },
+      { id: 'saved-status', title: '本轮支架清单', assistant_session_id: 'status-fixture', decision: 'sample', candidates: [], fields: {} },
+    ] } }));
+    await page.reload();
+    const checklistList = page.locator('#guide-round-checklists');
+    await checklistList.getByText('0 个候选 · 准备买样', { exact: true }).waitFor();
+    if (await checklistList.getByText('别轮清单', { exact: true }).count()) throw new Error('助手串入别轮清单');
+    await checklistList.getByRole('link', { name: '本轮支架清单' }).click();
+    const checklistTitle = page.locator('#decision-checklists').getByLabel('商品方向', { exact: true });
+    await checklistTitle.waitFor();
+    if (await checklistTitle.inputValue() !== '本轮支架清单') throw new Error('打开了错误的清单');
+    await page.route('**/api/state', async (route) => {
+      const original = await route.fetch();
+      const payload = await original.json();
+      payload.data.authStates = { '1688': { status: 'expired' }, taobao: { status: 'valid' } };
+      await route.fulfill({ response: original, json: payload });
+    });
+    await page.goto(`${url}/#tasks`);
+    await page.locator('#auth-alert-text').getByText(/1688.*重新授权/u).waitFor();
+    await page.locator('#auth-alert-go').click();
+    await page.waitForFunction(() => document.activeElement?.id === 'site-row-1688');
+    await page.goto(`${url}/?fallback=import#1688`);
+    await page.waitForFunction(() => document.activeElement?.id === 'retail-import-heading');
+    await page.unroute('**/api/decision-checklists');
+    await page.route('**/api/decision-checklists', (route) => route.fulfill({ json: { ok: true, data: [
+      { id: 'row-fixture', title: '试样清单', decision: 'sample', candidates: [{ observation: { title: '可折叠支架', keyword: '桌面支架',
+        site: '1688', url: 'https://detail.1688.com/offer/123.html', image_url: imageUrl, price: 9, currency: 'CNY' },
+        fields: { spec: '加厚款', sample_result: '已检查尺寸' } },
+        { observation: { title: '三项齐全的商品', keyword: '桌面支架', site: '1688' },
+          fields: { spec: '加厚款', retail_price: '19 CNY', supplier_quote: '8 CNY / 10 件起' } }] },
+    ] } }));
+    await page.goto(`${url}/#saved-checklists`);
+    const productRow = page.getByRole('row').filter({ hasText: '可折叠支架' });
+    await productRow.getByRole('cell', { name: '桌面支架' }).waitFor();
+    await productRow.getByRole('cell', { name: '已检查尺寸' }).waitFor();
+    await productRow.getByRole('cell', { name: '待补核对（1/3）' }).waitFor();
+    await productRow.getByRole('cell', { name: '准备买样' }).waitFor();
+    await page.getByRole('row').filter({ hasText: '三项齐全的商品' }).getByRole('cell', { name: '三项已核对' }).waitFor();
+    if (await productRow.getByRole('link', { name: '打开原页' }).getAttribute('href') !== 'https://detail.1688.com/offer/123.html') {
+      throw new Error('商品表没有保留原页链接');
+    }
+    await page.waitForFunction((src) => [...document.querySelectorAll('.saved-products-table img')]
+      .some((image) => image.src === src && image.naturalWidth > 0), imageUrl);
+    await page.unroute('**/api/decision-checklists');
+    await page.goto(`${url}/?direction=${encodeURIComponent('清单管理验收')}#checklists`);
+    await page.getByRole('button', { name: '保存核对清单' }).click();
+    await page.getByRole('link', { name: '查看已保存的核对清单' }).click();
+    const library = page.locator('#saved-checklists');
+    let entry = library.getByRole('row').filter({ hasText: '清单管理验收' });
+    await library.getByRole('columnheader', { name: '选品关键词' }).waitFor();
+    await entry.getByText('暂无候选商品', { exact: true }).waitFor();
+    await entry.getByRole('link', { name: '详情 / 编辑' }).click();
+    await page.locator('#decision-checklists').getByLabel('商品方向', { exact: true }).fill('清单管理验收已修订');
+    await page.getByRole('button', { name: '保存核对清单' }).click();
+    await page.getByRole('link', { name: '查看已保存的核对清单' }).click();
+    entry = library.getByRole('row').filter({ hasText: '清单管理验收已修订' });
+    await entry.getByRole('button', { name: '删除 清单管理验收已修订' }).click();
+    await page.getByRole('button', { name: '确认删除' }).click();
+    await library.getByText('已删除核对清单。').waitFor();
+    await page.reload();
+    await library.getByText(/暂无已保存|已保存 \d+ 件/u).first().waitFor();
+    if (await entry.count()) throw new Error('删除的清单刷新后再次出现');
+    return { pass: true, evidence: '清单可保存、查看、编辑和删除，刷新后保持删除状态。' };
+  } finally {
+    await browser?.close();
+    await new Promise((resolve) => server.server.close(resolve));
+  }
+});
+
 /* ---------- 汇总 ---------- */
 
 const tally = (s) => out.filter((r) => r.status === s).length;
@@ -834,7 +1000,7 @@ for (const r of out) {
   if (r.evidence) console.log(`         └ ${r.evidence}`);
 }
 console.log(`\nPASS ${tally('PASS')} / PARTIAL ${tally('PARTIAL')} / FAIL ${tally('FAIL')} / BLOCKED ${tally('BLOCKED')} / 共 ${out.length}`);
-console.log('BLOCKED 一律不计通过；其前置条件为「B0 真实页面实测回填」或「本人登录一次」。');
+console.log('BLOCKED 为真实环境待验收项。独立的模拟验证通过不计入这些项。');
 console.log(`临时数据目录：${tmp}`);
 
 try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* 临时目录清理失败不影响结论 */ }

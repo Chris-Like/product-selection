@@ -23,6 +23,19 @@ export function renderCell(tag, text, attrs = {}) {
   return el(tag, { ...attrs, text: text == null || text === '' ? '未获取' : String(text) });
 }
 
+export function productThumbnail(item) {
+  const original = typeof item.image_url === 'string' && /^https:\/\//iu.test(item.image_url) ? item.image_url : null;
+  const src = item.thumbnail || original;
+  const unavailable = (text) => el('span', { class: 'footnote', text });
+  if (!src) return unavailable('未取得商品图');
+  const image = el('img', { class: 'product-thumbnail', src, alt: '', loading: 'lazy', width: 52, height: 52,
+    referrerpolicy: 'no-referrer', onerror: () => {
+      if (original && image.getAttribute('src') !== original) image.src = original;
+      else image.replaceWith(unavailable('图片暂无法加载'));
+    } });
+  return image;
+}
+
 export function clearNode(node) {
   while (node && node.firstChild) node.removeChild(node.firstChild);
 }

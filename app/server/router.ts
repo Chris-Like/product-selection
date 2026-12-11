@@ -1,5 +1,6 @@
 /** 本机 HTTP 路由：静态页 + JSON API；所有写操作经 runtime.submit() 单一入口。 */
 import { serveStatic } from './static.ts';
+import { installStudioSkill } from './skill-install.ts';
 import { providerReportInput } from '../core/service/provider-research.ts';
 
 async function readJson(req) {
@@ -35,6 +36,12 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
     const guidedSession = p.match(/^\/api\/assistant-guide\/([^/]+)$/);
 
     try {
+      if (req.method === 'POST' && p === '/api/intent/guide/candidates') {
+        if (!agentToken || req.headers['x-auto-pick-agent-token'] !== agentToken) {
+          return reply(res, { ok: false, code: 'PERMISSION_DENIED', message: '宿主 AI 桥接校验失败', hint: '使用 guide.ts 回写候选' }, 403);
+        }
+        return reply(res, await runtime.submit({ ...body, type: 'GUIDE_CANDIDATES_SET' }));
+      }
       // 宿主 AI 的本机桥接独立于网页会话令牌；模型回写不能经普通 Web API 提交。
       if (p.startsWith('/api/agent-bridge/')) {
         if (!agentToken || req.headers['x-auto-pick-agent-token'] !== agentToken) return reply(res, { ok: false, code: 'PERMISSION_DENIED', message: '宿主 AI 桥接校验失败', hint: '从 Skill 的 guide.ts 领取任务' }, 403);
@@ -96,6 +103,12 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       if (req.method === 'GET' && p === '/api/state') return reply(res, await runtime.state());
       if (req.method === 'GET' && p === '/api/demand-signals') return reply(res, await runtime.demandSignals());
       if (req.method === 'GET' && p === '/api/assistant-host') return reply(res, await runtime.assistantHost());
+      if (req.method === 'POST' && p === '/api/assistant-host/install-skill') {
+        if (body?.host !== 'codex' && body?.host !== 'workbuddy') {
+          return reply(res, { ok: false, message: '请选择 Codex 或 WorkBuddy。' }, 400);
+        }
+        return reply(res, { ok: true, ...await installStudioSkill(body.host, paths.root) });
+      }
       if (req.method === 'POST' && p === '/api/assistant-host/check') return reply(res, await runtime.checkAssistantConnection());
       if (req.method === 'GET' && p === '/api/assistant-history') return reply(res, await runtime.assistantHistory());
       if (p === '/api/todos') {
@@ -105,6 +118,9 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
       if (p === '/api/decision-checklists') {
         if (req.method === 'GET') return reply(res, await runtime.decisionChecklists());
         if (req.method === 'POST') return reply(res, await runtime.submit({ ...body, type: 'DECISION_CHECKLIST_SAVE' }));
+      }
+      if (p === '/api/decision-checklists/delete' && req.method === 'POST') {
+        return reply(res, await runtime.submit({ ...body, type: 'DECISION_CHECKLIST_DELETE' }));
       }
       if (p === '/api/decision-policy') {
         if (req.method === 'GET') return reply(res, await runtime.decisionSettings());
@@ -147,13 +163,14 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
         return reply(res, await runtime.workBuddyHandoff(body.prompt));
       }
       if (req.method === 'GET' && p === '/api/provider-research') {
-        return reply(res, await runtime.providerReports(u.searchParams.get('provider'), u.searchParams.get('platform'), u.searchParams.get('request')));
+        return reply(res, await runtime.providerReports(u.searchParams.get('provider'), u.searchParams.get('platform'), u.searchParams.get('request'), u.searchParams.get('report')));
       }
       if (p === '/api/direct-research/connection') {
         if (req.method === 'GET') return reply(res, runtime.directResearchStatus());
         if (req.method === 'POST') return reply(res, runtime.configureDirectResearch(body));
       }
       if (req.method === 'POST' && p === '/api/direct-research/search') return reply(res, await runtime.directResearchSearch(body));
+      if (req.method === 'POST' && p === '/api/direct-research/test') return reply(res, await runtime.testDirectResearchConnection(body?.provider));
       if (req.method === 'POST' && p === '/api/retail-web/search') return reply(res, await runtime.retailWebSearch(body));
       if (req.method === 'POST' && p === '/api/host-research/search') return reply(res, await runtime.hostResearchSearch(body));
       if (req.method === 'GET' && p === '/api/retail/status') return reply(res, runtime.retailStatus());

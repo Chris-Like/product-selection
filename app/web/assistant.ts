@@ -1,4 +1,4 @@
-import { el, clearNode, renderSupplyFacts } from './lib/render.js';
+import { el, clearNode, renderSupplyFacts, productThumbnail } from './lib/render.js';
 import { selectionOverrides } from './lib/selection-profile.js';
 import { confirmRemoval } from './lib/confirm-removal.js';
 import { platformPicker, platformCards, platforms } from './lib/assistant-platforms.js';
@@ -15,17 +15,27 @@ const platformResults = document.querySelector('#guide-platform-results');
 let sessionId = new URLSearchParams(location.search).get('session');
 let endpoint;
 let platformView;
+let platformProgress;
+let platformStates = [];
+let roundDraft;
+let roundRun;
+let roundSetup;
+let roundOverviewKey;
+let roundChecklistKey;
 const draftKey = () => `auto-pick-assistant-draft:${sessionId || 'new'}`;
 const configUrl = (site) => {
   const params = new URLSearchParams({ view: 'config' });
   if (sessionId) params.set('assistant', sessionId);
   if (site) params.set('site', site);
-  return `/?${params}`;
+  return `/?${params}${site ? '' : '#analysis-settings'}`;
 };
 
 function setSession(id) {
   if (sessionId !== id) {
     platformView = null;
+    platformStates = [];
+    roundDraft = roundRun = roundSetup = undefined;
+    renderRoundOverview();
     platformResults.hidden = true;
     clearNode(platformResults);
   }
@@ -38,7 +48,11 @@ function setSession(id) {
 function getPlatformView(draft, results = {}) {
   if (!draft?.guided_platforms?.some(({ platform }) => platform !== 'taobao')) return null;
   if (!platformView) {
-    platformView = platformCards(platformResults, draft.guided_platforms, request, endpoint, configUrl);
+    platformView = platformCards(platformResults, draft.guided_platforms, request, endpoint, configUrl, sessionId, (states) => {
+      platformStates = states;
+      updatePlatformProgress();
+      renderRoundOverview();
+    });
     platformView.seed(draft.queries[0] || '');
     platformView.paint(results);
     if (Object.values(results).some((row) => row.state === 'running')) {
@@ -53,11 +67,92 @@ function getPlatformView(draft, results = {}) {
   return platformView;
 }
 
+function updatePlatformProgress() {
+  if (!platformProgress?.isConnected) return;
+  const settled = platformStates.filter(({ state }) => ['done', 'empty', 'failed'].includes(state)).length;
+  const total = platformStates.length;
+  const complete = total > 0 && settled === total;
+  if (complete && step.textContent !== '平台查询结果') void loadAssistantHistory();
+  showStage(complete ? 5 : 4, complete ? '平台查询结果' : '正在查询平台');
+  platformProgress.textContent = complete
+    ? '本轮查询已结束。可在平台卡中查看结果、修改搜索词或单独重试。'
+    : `本轮已完成 ${settled} / ${total} 个平台。`;
+  nextCard.hidden = !complete;
+}
+
+function renderRoundOverview() {
+  const section = document.querySelector('#guide-round');
+  section.hidden = !roundDraft;
+  if (!roundDraft) { roundOverviewKey = roundChecklistKey = undefined; return; }
+  void loadRoundChecklists();
+  const key = JSON.stringify([sessionId, roundDraft.guided_platforms, roundDraft.queries, roundRun?.state, roundRun?.batch_id,
+    roundRun?.deleted_at, roundRun?.ended_at, roundRun?.stored, roundRun?.plan_units, roundSetup, platformStates]);
+  if (key === roundOverviewKey) return;
+  roundOverviewKey = key;
+  const selected = roundDraft.guided_platforms?.length ? roundDraft.guided_platforms : [{ platform: 'taobao', market: 'CN' }];
+  const labels = { idle: '待查询', running: '查询中', done: '已完成', empty: '无匹配商品', failed: '查询失败',
+    stopped: '已停止', partial: '部分完成', not_started: '未启动' };
+  document.querySelector('#guide-round-platforms').replaceChildren(...selected.map(({ platform, market }) => {
+    const taobao = platform === 'taobao';
+    const row = platformStates.find((item) => item.platform === platform);
+    const run = taobao ? roundRun : null;
+    const setup = taobao ? roundSetup : null;
+    const state = setup ? '需配置' : run?.deleted_at ? '已删除' : labels[run?.state || row?.state || 'idle'] || '状态待确认';
+    const queries = taobao ? (run?.plan_units?.map(({ keyword }) => keyword) || roundDraft.queries || []).join('、') : row?.query;
+    const count = taobao ? run?.stored : row?.count;
+    const params = new URLSearchParams({ assistant: sessionId });
+    if (run?.batch_id && run.ended_at && !run.deleted_at) params.set('batch', run.batch_id);
+    if (row?.reportId) params.set('report', row.reportId);
+    const link = params.has('batch') || params.has('report') ? el('a', { href: `/?${params}#${taobao ? 'results' : platform}`,
+      text: row?.historical ? '查看上次报告' : '查看本轮结果' }) : null;
+    const retry = !taobao && ['failed', 'empty'].includes(row?.state) ? el('button', { type: 'button', class: 'ghost',
+      text: '转到平台重试', onclick: () => platformView?.focus(platform) }) : null;
+    return el('li', { class: 'row' }, [el('strong', { text: `${platforms[platform]?.name || platform} · ${market}` }),
+      el('span', { class: 'grow', text: [queries, state, count == null ? '' : `${count} 条`, setup?.message || row?.message].filter(Boolean).join(' · ') }),
+      link, setup ? el('a', { href: configUrl(setup.site_id), target: '_blank', rel: 'noopener', text: '打开配置' }) : null,
+      taobao && (setup || (run?.ended_at && run.state !== 'done'))
+        ? el('a', { href: `/?${new URLSearchParams({ assistant: sessionId, fallback: 'import' })}#taobao`, text: '改用 Excel 导入' }) : null, retry]);
+  }));
+}
+
+async function loadRoundChecklists() {
+  if (!roundDraft || !sessionId) return;
+  const content = document.querySelector('#guide-round-checklists');
+  const id = sessionId;
+  const batch = roundRun?.batch_id;
+  const refs = new Set(platformStates.filter(({ reportId }) => reportId).map(({ reportId }) => `provider-report:${reportId}`));
+  if (batch) refs.add(batch);
+  const key = JSON.stringify([id, [...refs]]);
+  if (key === roundChecklistKey) return;
+  roundChecklistKey = key;
+  content.textContent = '正在读取本轮核对清单…';
+  try {
+    const saved = await request('/api/decision-checklists');
+    if (roundChecklistKey !== key || !roundDraft || sessionId !== id) return;
+    const matches = saved.filter((row) => row.assistant_session_id ? row.assistant_session_id === id
+      : refs.has(row.batch_id) || row.candidates?.some(({ batchId }) => refs.has(batchId)));
+    const decisions = { investigate: '继续查证', sample: '准备买样', pause: '暂缓', abandon: '放弃' };
+    content.replaceChildren(...(matches.length ? matches.map((row) => {
+      const params = new URLSearchParams({ assistant: id, checklist: row.id });
+      return el('div', { class: 'row' }, [
+        el('a', { class: 'grow', href: `/?${params}#checklists`, text: row.title }),
+        el('span', { class: 'footnote', text: `${row.candidates?.length || 0} 个候选 · ${decisions[row.decision] || '尚未决定'}` }),
+      ]);
+    }) : [el('p', { class: 'hint', text: '本轮还没有已保存的核对清单。可从查询结果勾选候选后保存。' })]));
+  } catch {
+    if (roundChecklistKey === key) {
+      roundChecklistKey = undefined;
+      content.textContent = '暂时无法读取本轮核对清单。';
+    }
+  }
+}
+
 function renderPlatformOnly(payload) {
-  showStage(5, '多平台查询');
-  panel.replaceChildren(el('p', { text: payload.draft.requirements }),
-    el('p', { class: 'hint', text: '各平台独立查询。可在对应结果卡修改搜索词并单独重试。' }));
-  nextCard.hidden = false;
+  roundDraft = payload.draft;
+  renderRoundOverview();
+  platformProgress = el('p', { class: 'hint', role: 'status' });
+  panel.replaceChildren(el('p', { text: payload.draft.requirements }), platformProgress);
+  updatePlatformProgress();
 }
 
 let historyRequest = 0;
@@ -68,7 +163,7 @@ async function loadAssistantHistory() {
   try {
     const entries = await request('/api/assistant-history');
     if (reading !== historyRequest) return;
-    document.querySelector('#guide-history-title').textContent = `历史采集（${entries.length} 轮）`;
+    document.querySelector('#guide-history-title').textContent = `找品历史（${entries.length} 轮）`;
     status.textContent = entries.length ? '' : '暂无已结束的助手采集。';
     list.replaceChildren(...entries.map((entry) => {
       const href = `/assistant.html?session=${encodeURIComponent(entry.sessionId)}`;
@@ -77,8 +172,8 @@ async function loadAssistantHistory() {
         el('a', { href, class: 'grow', text: entry.title,
           ...(entry.sessionId === sessionId && { 'aria-current': 'page' }) }),
         el('span', { class: 'footnote', text: `${Number.isNaN(when.getTime()) ? '' : when.toLocaleString('zh-CN') } · ${entry.count} 条观察` }),
-        el('a', { href: `/?batch=${encodeURIComponent(entry.batchId)}&assistant=${encodeURIComponent(entry.sessionId)}#results`, text: '商品明细' }),
-        el('button', { type: 'button', class: 'ghost danger', text: '删除轮次', 'aria-label': `删除轮次：${entry.title}`,
+        entry.batchId ? el('a', { href: `/?batch=${encodeURIComponent(entry.batchId)}&assistant=${encodeURIComponent(entry.sessionId)}#results`, text: '商品明细' }) : null,
+        entry.batchId ? el('button', { type: 'button', class: 'ghost danger', text: '删除轮次', 'aria-label': `删除轮次：${entry.title}`,
           onclick: (event) => confirmRemoval('删除这轮采集？', '轮次及其商品明细会从列表中隐藏，可以恢复。', event.currentTarget, async () => {
             const { opId } = await request('/api/run/delete', { batchId: entry.batchId });
             if (sessionId === entry.sessionId) render(await request(endpoint));
@@ -100,7 +195,7 @@ async function loadAssistantHistory() {
             status.replaceChildren('已删除采集轮次。 ', restore, permanent, feedback);
             return restore;
           }),
-        }),
+        }) : null,
       ]);
     }));
   } catch {
@@ -245,6 +340,10 @@ nextToggle.addEventListener('click', () => {
 });
 
 function renderResult({ session, draft, run, facts, capture_error }) {
+  roundDraft = draft;
+  roundRun = run;
+  roundSetup = undefined;
+  renderRoundOverview();
   if (run?.ended_at && !run.deleted_at) void loadAssistantHistory();
   showStage(5, '采集结果');
   clearNode(panel);
@@ -275,6 +374,8 @@ function renderResult({ session, draft, run, facts, capture_error }) {
         stop();
         renderResult(payload);
       } else {
+        roundRun = payload.run;
+        renderRoundOverview();
         const text = captureProgress(payload.run, draft.queries.length);
         if (progress.textContent !== text) progress.textContent = text;
       }
@@ -307,9 +408,22 @@ function renderResult({ session, draft, run, facts, capture_error }) {
       panel.append(el('p', { class: 'hint', text: `${item.keyword || item.name}：${item.reason}` }));
     }
   }
-  if (run.batch_id && run.stored > 0) {
+  if (run.batch_id && run.ended_at) {
     const params = new URLSearchParams({ batch: run.batch_id, assistant: sessionId });
-    panel.append(el('a', { href: `/?${params}#results`, text: '查看本轮商品明细' }));
+    panel.append(el('a', { href: `/?${params}#results`, text: '查看本轮结果' }));
+    if (run.stored > 0) {
+      const preview = el('ul', { class: 'list', 'aria-label': '本轮商品预览' });
+      const batch = new URLSearchParams({ batchId: run.batch_id });
+      panel.append(preview);
+      void request(`/api/results?${batch}`).then(({ rows = [], activeBatchId }) => {
+        if (!preview.isConnected || activeBatchId !== run.batch_id) return;
+        preview.replaceChildren(...rows.filter(({ snapshot }) => snapshot.record_status === 'stored').slice(0, 6)
+          .map(({ snapshot }) => el('li', { class: 'row' }, [productThumbnail(snapshot),
+            el('strong', { class: 'grow', text: snapshot.title || '商品标题未获取' }),
+            /^https:\/\//iu.test(snapshot.source_url || '') ? el('a', { href: snapshot.source_url, target: '_blank',
+              rel: 'noopener noreferrer', text: '打开商品原页' }) : null])));
+      }).catch(() => preview.remove());
+    }
   }
   // Focus Flow：结果卡内直接给「再找一个商品」主按钮，常用操作 2 次点击内可达。
   // 复用底部折叠的需求卡（nextToggle + renderIntake），不新增 tab / 弹窗 / 后端调用。
@@ -328,15 +442,18 @@ async function capture(version, queryCount, notice) {
   const control = captureStopControl(sessionId);
   notice.after(control);
   const stop = watchCapture(({ run }) => {
+    if (run) { roundRun = run; renderRoundOverview(); }
     const progress = run?.ended_at ? '正在汇总采集结果…' : captureProgress(run, queryCount);
     if (message.textContent !== progress) message.textContent = progress;
   });
   try {
     const result = await request(endpoint, { action: 'capture', expectedVersion: version });
     if (result.setup) {
+      roundSetup = result.setup;
+      renderRoundOverview();
       message.textContent = result.setup.message;
       clearNode(notice);
-      notice.append(el('a', { href: configUrl(result.setup.site_id), target: '_blank', rel: 'noopener', text: '打开站点设置' }),
+      notice.append(el('a', { href: configUrl(result.setup.site_id), target: '_blank', rel: 'noopener', text: result.setup.site_id ? '打开站点设置' : '打开分析方式设置' }),
         el('span', { class: 'hint', text: ' 设置完成后，回来再点「开始采集」。' }));
       return null;
     }
@@ -348,6 +465,8 @@ async function capture(version, queryCount, notice) {
       message.textContent = '';
       return current;
     }
+    roundRun = { state: 'failed' };
+    renderRoundOverview();
     throw error;
   } finally {
     stop();
@@ -358,6 +477,8 @@ async function capture(version, queryCount, notice) {
 function render(payload, { showRequirements = false, editedQueries } = {}) {
   const { session, draft } = payload;
   clearNode(panel);
+  roundDraft = roundRun = roundSetup = undefined;
+  renderRoundOverview();
   const selectedPlatforms = draft?.guided_platforms || [];
   const includeTaobao = !selectedPlatforms.length || selectedPlatforms.some(({ platform }) => platform === 'taobao');
   const sources = getPlatformView(draft, payload.platformResults);
@@ -579,11 +700,9 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
       none.disabled = true;
       const first = terms.map((term) => term.trim()).find(Boolean);
       if (!first) throw new Error('请填写至少一个搜索词。');
-      if (sources) {
-        sources.seed(first, true);
-        void sources.start();
-      }
       if (!includeTaobao) {
+        sources?.seed(first, true);
+        void sources?.start();
         renderPlatformOnly({ session, draft: captureDraft });
         step.focus();
         return;
@@ -598,6 +717,12 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
         savedText = submitted;
         if (hasControl) control.value = captureDraft.control_query || '';
       }
+      roundDraft = captureDraft;
+      roundRun = { state: 'running' };
+      roundSetup = undefined;
+      renderRoundOverview();
+      sources?.seed(first, true);
+      void sources?.start();
       const result = await capture(version, captureDraft.queries.length, notice);
       if (!result) return;
       renderResult({ session: { ...session, version: version + 1 }, draft: captureDraft, ...result });
@@ -622,8 +747,15 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
     });
   }
   syncSelection();
+  const source1688 = selectedPlatforms.some(({ platform }) => platform === '1688') ? el('select', { 'aria-label': '本轮 1688 查询方式',
+    onchange: ({ currentTarget }) => sources?.setMethod('1688', currentTarget.value) }, [
+    el('option', { value: 'auto', text: '自动选择' }), el('option', { value: 'web', text: '网页登录态' }),
+    el('option', { value: 'linkfox', text: 'LinkFox 接口' }),
+  ]) : null;
   const changePlatforms = selectedPlatforms.length ? action('修改平台', async () => {
     showStage(1, '修改需求和平台');
+    roundDraft = undefined;
+    renderRoundOverview();
     platformResults.hidden = true;
     panel.replaceChildren();
     renderIntake(panel, draft.requirements, selectedPlatforms);
@@ -632,6 +764,7 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
   panel.append(el('p', { class: 'hint', text: selectedPlatforms.length
     ? `本轮平台：${selectedPlatforms.map(({ platform, market }) => `${platforms[platform]?.name || platform}（${market}）`).join('、')}`
     : '待采集。确认搜索词后，点击「开始采集」。' }),
+    source1688 ? el('label', {}, ['1688 查询方式 ', source1688]) : null,
     el('div', { class: 'inline-actions guide-capture-actions' }, [back, start, changePlatforms, refresh, choices.length ? selectionStatus : null]), notice);
 }
 
@@ -824,5 +957,9 @@ async function init() {
 }
 
 window.addEventListener('popstate', () => location.reload());
+window.addEventListener('focus', () => {
+  roundChecklistKey = undefined;
+  void loadRoundChecklists();
+});
 window.addEventListener('pageshow', (event) => { if (event.persisted) location.reload(); });
 init();

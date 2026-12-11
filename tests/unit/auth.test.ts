@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   storageStateExpired, loginRedirected, createAuthManager, readStorageState, cleanAbandonedAuthSnapshots,
+  platformStorageState,
 } from '../../app/collector/auth.ts';
 
 function tmpDir() {
@@ -18,7 +19,7 @@ function stubRepos(dir, initial = {}) {
     get status() { return meta.status; },
     AuthStateRepository: {
       pathFor: (id) => path.join(dir, `${id}.json`),
-      exists: async () => fs.existsSync(path.join(dir, 'taobao.json')),
+    exists: async (id) => fs.existsSync(path.join(dir, `${id}.json`)),
       meta: async () => ({ ok: true, data: { ...meta } }),
       setMeta: async (id, patch) => { meta = { ...meta, ...patch }; return { ok: true, data: meta }; },
     },
@@ -39,16 +40,13 @@ function fakePlaywright() {
         locator: () => ({ count: async () => 0 }),
       };
     },
-    async storageState() {
+    async cookies() {
       const count = n === 0 ? 1 : 3; // 基线 1 条 → 登录后 3 条
       n += 1;
-      return {
-        cookies: Array.from({ length: count }, (_, i) => ({
+      return Array.from({ length: count }, (_, i) => ({
           name: `c${i}`, value: 'v', domain: 'example.com', path: '/',
           expires: Math.floor(Date.now() / 1000) + 3600,
-        })),
-        origins: [],
-      };
+      }));
     },
   };
   const browser = {
@@ -59,23 +57,37 @@ function fakePlaywright() {
   return { pw: { chromium: { launch: async () => browser } }, browser };
 }
 
-test('1688 登录只读取 Cookie，重复打开不会打断当前验证窗口', async () => {
+for (const site of [
+  ['taobao', 'https://www.taobao.com/'], ['1688', 'https://login.1688.com/member/signin.htm'],
+  ['pinduoduo', 'https://mobile.yangkeduo.com/'], ['douyin', 'https://www.douyin.com/'],
+  ['xiaohongshu', 'https://www.xiaohongshu.com/explore'],
+]) test(`${site[0]} 登录与 1688 一致，重复打开及过早确认均不关闭窗口`, async (t) => {
+  const [id, url] = site;
   const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const repos = stubRepos(dir);
   const auth = createAuthManager({ repos });
   const { pw, browser } = fakePlaywright();
   const context = await browser.newContext();
   let navigations = 0;
-  let reads = 0;
-  context.newPage = async () => ({ goto: async () => { navigations++; } });
-  context.cookies = async () => Array.from({ length: ++reads }, (_, i) => ({ name: `c${i}`, value: 'v' }));
-  context.storageState = async () => { assert.fail('不应对 1688 验证窗口调用 storageState'); };
-  const options = { playwright: pw, url: 'https://www.1688.com/' };
-  assert.equal((await auth.beginLogin('1688', options)).ok, true);
-  assert.equal((await auth.beginLogin('1688', options)).ok, false);
+  let closed = 0;
+  let signedIn = false;
+  browser.on('disconnected', () => { closed++; });
+  context.newPage = async () => ({ goto: async (address) => { assert.equal(address, url); navigations++; } });
+  context.cookies = async () => [{ name: 'guest', value: 'v' },
+    ...(signedIn ? [{ name: 'session', value: 'v' }] : [])];
+  context.storageState = async () => ({ cookies: await context.cookies(), origins: [] });
+  const options = { playwright: pw, url };
+  assert.equal((await auth.beginLogin(id, options)).ok, true);
+  assert.equal((await auth.beginLogin(id, options)).ok, false);
+  assert.equal((await auth.finishLogin(id)).ok, false);
+  assert.equal((await auth.status(id)).status, 'logging_in');
+  assert.equal(closed, 0);
   assert.equal(navigations, 1);
-  assert.equal((await auth.finishLogin('1688')).ok, true);
-  assert.deepEqual((await readStorageState(path.join(dir, '1688.json'))).origins, []);
+  signedIn = true;
+  assert.equal((await auth.finishLogin(id)).ok, true);
+  assert.equal(closed, 1);
+  assert.deepEqual((await readStorageState(path.join(dir, `${id}.json`))).origins, []);
 });
 
 test('cookie 全过期才判过期；会话 cookie / 部分未过期不误判', () => {
@@ -180,4 +192,58 @@ test('取消登录丢弃本次快照，不覆盖已有的有效登录态', async
   const state = await readStorageState(target);
   assert.equal(state.cookies[0].name, 'old');
   assert.equal(fs.existsSync(`${target}.pending`), false);
+});
+
+test('采集态验证拦截不污染登录态：历史 captcha_blocked 残留 + 有效 cookie 仍判为 valid', async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'taobao.json'), JSON.stringify({
+    cookies: [{ name: 'sid', value: 'v', domain: '.taobao.com', path: '/',
+      expires: Math.floor(Date.now() / 1000) + 3600 }],
+    origins: [],
+  }));
+  const repos = stubRepos(dir, { status: 'captcha_blocked' });
+  const auth = createAuthManager({ repos });
+  const s = await auth.status('taobao');
+  assert.equal(s.status, 'valid');
+  assert.equal(s.code, null);
+});
+
+test('风控弹层即使规则提示词为空也判为验证码，不绕行', async () => {
+  const auth = createAuthManager({ repos: stubRepos(tmpDir()) });
+  const page = {
+    url: () => 'https://s.taobao.com/search',
+    locator: (selector) => ({ all: async () => selector.includes('baxia') ? [{ isVisible: async () => true }] : [] }),
+  };
+  assert.equal(await auth.challengeSignal(page, { challenge_hints: [] }), '可见的 Baxia 验证弹层');
+  assert.equal(await auth.challengeSignal(page, { challenge_hints: ['不存在的选择器'] }), '可见的 Baxia 验证弹层');
+  const hidden = { ...page, locator: () => ({ all: async () => [{ isVisible: async () => false }] }) };
+  assert.equal(await auth.challengeSignal(hidden, { challenge_hints: ['.hidden-challenge'] }), null);
+  assert.equal(await auth.challengeSignal({ ...hidden,
+    url: () => 'https://s.taobao.com/_____tmd_____/punish',
+  }, {}), '验证页地址');
+});
+
+test('登录态只保留本平台域名的网页存储，密码类键与第三方域丢弃', async () => {
+  const context = { storageState: async () => ({
+    cookies: [
+      { name: 'session', domain: '.taobao.com' },
+      { name: 'tracker', domain: '.mmstat.com' },
+      { name: 'other', domain: '.example.com' },
+    ],
+    origins: [
+      { origin: 'https://s.taobao.com', localStorage: [
+        { name: '_m_h5_tk', value: 'site-token' },
+        { name: 'saved_password', value: 'should-drops' },
+      ] },
+      { origin: 'https://login.tmall.com', localStorage: [{ name: 'prefs', value: 'ok' }] },
+      { origin: 'https://evil.example.com', localStorage: [{ name: 'x', value: 'y' }] },
+    ],
+  }) };
+  const state = await platformStorageState('taobao', context);
+  assert.deepEqual(state.cookies.map((c) => c.name), ['session']);
+  assert.deepEqual(state.origins.map((o) => o.origin), ['https://s.taobao.com', 'https://login.tmall.com']);
+  assert.deepEqual(state.origins[0].localStorage.map((x) => x.name), ['_m_h5_tk']);
+  const unknown = await platformStorageState('unknown-site', context);
+  assert.equal(unknown.origins.length, 0);
 });

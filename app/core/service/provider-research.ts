@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ok, err } from '../shared/result.ts';
-import { localThumbnail } from '../shared/thumbnail.ts';
+import { localThumbnail, productImageUrl } from '../shared/thumbnail.ts';
 
 const platforms = {
   fastmoss: ['tiktok_shop'],
@@ -40,6 +40,8 @@ export function providerReportInput(raw) {
       price_type: clean(item?.price_type, 48), units_sold: number(item?.units_sold),
       sales_basis: clean(item?.sales_basis, 120), sales_is_estimate: typeof item?.sales_is_estimate === 'boolean' ? item.sales_is_estimate : null,
       spec: clean(item?.spec, 200), source: clean(item?.source, 120),
+      image_url: productImageUrl(item?.image_url),
+      supplier: clean(item?.supplier, 200), minimumOrder: number(item?.minimumOrder), unit: clean(item?.unit, 32), tiers: clean(item?.tiers, 500),
       thumbnail: raw.provider === 'retail_web' ? localThumbnail(item?.thumbnail) : null,
       observed_at: clean(item?.observed_at, 10), note: clean(item?.note, 500),
     })) : null,
@@ -47,7 +49,7 @@ export function providerReportInput(raw) {
 }
 
 export function createProviderResearch(analysis) {
-  async function save(input = {}, { direct = false } = {}) {
+  async function save(input = {}, { direct = false, id: reportId = randomUUID() } = {}) {
     const { provider, platform } = input;
     const market = clean(input.market, 32);
     const query = clean(input.query, 200);
@@ -68,13 +70,16 @@ export function createProviderResearch(analysis) {
       const price = number(raw?.price);
       const currency = /^[A-Z]{3}$/.test(raw?.currency || '') ? raw.currency : null;
       if (!title || !(id || url)) return err('STORAGE_FAILED', '候选缺少标题和可核对的标识', '保留商品 ID 或来源链接');
-      items.push({ id: id || null, title, url, price: currency ? price : null, currency,
+      const imageUrl = productImageUrl(raw.image_url);
+      items.push({ ...(imageUrl && { image_url: imageUrl }), id: id || null, title, url, price: currency ? price : null, currency,
         price_type: clean(raw.price_type, 48) || null, units_sold: number(raw.units_sold),
         ...(hostSupplied && {
           title_zh: clean(raw.title_zh, 180) || null, source_url: productUrl(raw.source_url),
           sales_basis: clean(raw.sales_basis, 120) || null,
           sales_is_estimate: typeof raw.sales_is_estimate === 'boolean' ? raw.sales_is_estimate : null,
         }),
+        ...(platform === '1688' && provider === 'linkfox' && { supplier: clean(raw.supplier, 200) || null,
+          minimumOrder: number(raw.minimumOrder), unit: clean(raw.unit, 32) || null, tiers: clean(raw.tiers, 500) || null }),
         spec: clean(raw.spec, 200) || null,
         ...(provider === 'retail_web' && { thumbnail: localThumbnail(raw.thumbnail) }),
         ...(provider === 'retail_csv' && {
@@ -83,7 +88,7 @@ export function createProviderResearch(analysis) {
         }) });
     }
     const budget = ['taobao_alliance', 'retail_csv'].includes(provider) ? number(input.budget) : null;
-    const report = { id: randomUUID(), provider, platform, market, query, tool, window, budget,
+    const report = { id: reportId, provider, platform, market, query, tool, window, budget,
       imported_at: new Date().toISOString(), origin: provider === 'retail_web' ? 'web_capture' : direct ? 'direct_api'
         : { taobao_alliance: 'authorized_api', retail_csv: 'csv_import' }[provider] || 'host_supplied',
       ...((hostSupplied || provider === 'retail_web') && { request_id: requestId(input.request_id), coverage: clean(input.coverage, 400) || null, caveat: clean(input.caveat, 400) || null }),
@@ -92,13 +97,13 @@ export function createProviderResearch(analysis) {
     return ok(report);
   }
 
-  async function list(provider, platform, requested) {
+  async function list(provider, platform, requested, selectedId) {
     const records = await analysis.list('provider-research:');
     if (!records.ok) return records;
     return ok((records.data || []).map(({ value }) => value)
       .filter((report) => (!provider || report.provider === provider) && (!platform || report.platform === platform) &&
         (!requested || report.request_id === requested))
-      .sort((a, b) => b.imported_at.localeCompare(a.imported_at)).slice(0, 30));
+      .sort((a, b) => Number(b.id === selectedId) - Number(a.id === selectedId) || b.imported_at.localeCompare(a.imported_at)).slice(0, 30));
   }
 
   async function addDisplayDetails(reportId, details) {

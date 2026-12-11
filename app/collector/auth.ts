@@ -1,7 +1,8 @@
 /**
- * 登录态管理（D3=B′）：不录入、不保存任何密码。
+ * 登录态管理（D3=B′ 修订版）：不录入、不保存任何密码。
  * 本人点「登录」→ 打开有头浏览器到站点登录起始页 → 本人手动输入或扫码
- * → 系统把 storageState（cookies）存到本机 → 采集时复用免登录。
+ * → 系统把「同域 cookies + 同域 localStorage」存到本机 → 采集时复用免登录。
+ * 网页存储只在平台白名单域名内保存，且过滤密码/凭据类键；第三方域与密码一律不落盘。
  * 过期判定只依据本地 cookie 有效期与页面重定向 / 规则提示，不虚构站点特征。
  */
 import fs from 'node:fs/promises';
@@ -14,6 +15,34 @@ import { failure } from '../core/shared/errors.ts';
 const GENERIC_LOGIN_PATH_HINTS = Object.freeze([
   /\/login\b/i, /\/signin\b/i, /\/passport\b/i, /\/auth\b/i, /\/login\.htm/i,
 ]);
+
+/**
+ * D3=B′ 修订：只保存本平台域名下的网页存储。
+ * 只列域名白名单，不记录任何具体 token 值；未知站点退回「仅 cookies」。
+ */
+const AUTH_ORIGIN_WHITELIST = Object.freeze({
+  taobao: [/^https?:\/\/(?:[^.]+\.)?(?:taobao|tmall)\.com(?::\d+)?$/iu],
+  '1688': [/^https?:\/\/(?:[^.]+\.)?1688\.com(?::\d+)?$/iu],
+  xiaohongshu: [/^https?:\/\/(?:[^.]+\.)?xiaohongshu\.com(?::\d+)?$/iu],
+});
+const SENSITIVE_STORAGE_KEY = /(?:pass(word|wd)?|secret|credential|private[_-]?key|auth[_-]?code)/iu;
+
+/** 白名单过滤后的 storageState：cookies 与 origins 都只保留本平台域名；密码类键丢弃。 */
+export async function platformStorageState(siteId, context) {
+  const full = typeof context.storageState === 'function';
+  const state = full ? await context.storageState() : { cookies: await context.cookies(), origins: [] };
+  const allowed = AUTH_ORIGIN_WHITELIST[siteId] || [];
+  const hostAllowed = (domain = '') => allowed.some((re) => re.test(`https://${String(domain).replace(/^\./u, '')}`));
+  // 只有完整 storageState 才做域名过滤；只暴露 cookies() 的调用方沿用原语义。
+  const cookies = (Array.isArray(state.cookies) ? state.cookies : [])
+    .filter((c) => !full || !c.domain || hostAllowed(c.domain));
+  const origins = allowed.length ? (Array.isArray(state.origins) ? state.origins : [])
+    .filter((o) => allowed.some((re) => re.test(String(o.origin || ''))))
+    .map((o) => ({ origin: o.origin, localStorage: (Array.isArray(o.localStorage) ? o.localStorage : [])
+      .filter((item) => item && typeof item.name === 'string' && !SENSITIVE_STORAGE_KEY.test(item.name)) }))
+    .filter((o) => o.localStorage.length) : [];
+  return { cookies, origins };
+}
 
 /** 只在本机读 storageState；读不到返回 null，不抛异常。 */
 export async function readStorageState(file) {
@@ -68,15 +97,17 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
     const state = exists ? await readStorageState(target) : null;
     const loggingIn = sessions.has(siteId);
     const cookieCount = Array.isArray(state?.cookies) ? state.cookies.length : 0;
+    // 登录态只认凭据本身：cookie 存在且未过期即 valid。
+    // captcha_blocked 是采集态（本轮遇到风控拦截），不进登录态——历史残留的
+    // meta.status=captcha_blocked 也不再让用户扫码后仍看到「需人工验证」。
     const status = loggingIn ? 'logging_in'
       : !cookieCount ? 'unknown'
       : meta.status === 'expired' || storageStateExpired(state) ? 'expired'
-      : meta.status === 'captcha_blocked' ? 'captcha_blocked'
-      : ['valid', 'logging_in'].includes(meta.status) ? 'valid' : 'unknown';
+      : 'valid';
     return {
       site_id: siteId,
       status,
-      code: { unknown: 'AUTH_REQUIRED', expired: 'AUTH_EXPIRED', captcha_blocked: 'CAPTCHA_BLOCKED' }[status] || null,
+      code: { unknown: 'AUTH_REQUIRED', expired: 'AUTH_EXPIRED' }[status] || null,
       exists,
       path: target,
       updated_at: meta.updated_at || null,
@@ -102,19 +133,25 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
     return ok(s);
   }
 
-  async function finalize(siteId) {
+  async function finalize(siteId, { keepOpenOnMissing = false } = {}) {
     const s = sessions.get(siteId);
     if (!s || s.finalized) return s?.result || 'none';
     s.finalized = true;
-    s.closed = true;
-    if (s.timer) clearInterval(s.timer);
-    clearTimeout(s.expiry);
     try {
       const st = await s.readState();
       if (Array.isArray(st.cookies)) s.snapshot = st;
     } catch { /* 窗口已关闭，用最后一次定时快照 */ }
 
-    if ((s.snapshot?.cookies.length || 0) > s.baseline) {
+    const hasNewCookies = (s.snapshot?.cookies.length || 0) > s.baseline;
+    if (!hasNewCookies && keepOpenOnMissing && !s.disconnected) {
+      s.finalized = false;
+      return 'keep_open';
+    }
+    s.closed = true;
+    if (s.timer) clearInterval(s.timer);
+    clearTimeout(s.expiry);
+
+    if (hasNewCookies) {
       const pending = `${s.target}.${randomUUID()}.pending`;
       try {
         await fs.writeFile(pending, JSON.stringify(s.snapshot), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
@@ -142,11 +179,9 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
   async function beginLogin(siteId, { playwright, url, intervalMs } = {}) {
     if (!playwright) return failure('PLAYWRIGHT_MISSING', { site: siteId });
     if (!url) return failure('RULE_MISSING', { site: siteId, field: '登录入口' });
-    if (siteId === '1688' && sessions.has(siteId)) {
-      return err('AUTH_REQUIRED', '1688 登录窗口已打开', '请在现有窗口完成验证，或先取消本次登录');
+    if (sessions.has(siteId)) {
+      return err('AUTH_REQUIRED', '该平台的登录窗口已打开', '请在现有窗口完成验证，或先取消本次登录');
     }
-    const cancelled = await cancelLogin(siteId, { silent: true });
-    if (!cancelled.ok) return cancelled;
     const prev = await status(siteId);
 
     let browser;
@@ -155,16 +190,14 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
       const context = await browser.newContext();
       const page = await context.newPage();
       await page.goto(url, { waitUntil: 'domcontentloaded' });
-      // 1688 验证期间只读浏览器 Cookie，避免 storageState 访问页面源以提取网页存储。
-      const readState = siteId === '1688'
-        ? async () => ({ cookies: await context.cookies(), origins: [] })
-        : () => context.storageState();
+      // D3=B′ 修订：本人扫码期间读取同域 cookies + 网页存储（白名单 + 过滤密码类键）。
+      const readState = async () => platformStorageState(siteId, context);
 
       const target = repos.AuthStateRepository.pathFor(siteId);
       await fs.mkdir(path.dirname(target), { recursive: true });
       const session = {
         browser, context, page, target, readState, snapshot: null,
-        baseline: 0, timer: null, finalized: false, closed: false,
+        baseline: 0, timer: null, finalized: false, closed: false, disconnected: false,
         prevStatus: prev.status, result: 'none',
       };
       try {
@@ -174,16 +207,16 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
 
       let reading = false;
       const tick = async () => {
-        if (session.closed || reading) return;
+        if (session.closed || session.finalized || reading) return;
         reading = true;
         try {
           const st = await readState();
-          if (!session.closed && Array.isArray(st.cookies)) session.snapshot = st;
+          if (!session.closed && !session.finalized && Array.isArray(st.cookies)) session.snapshot = st;
         } catch { /* 窗口正在关闭，忽略单次快照 */ }
         finally { reading = false; }
       };
       await tick();
-      const ms = Math.max(siteId === '1688' ? 5000 : 500, Number(intervalMs ?? snapshotIntervalMs) || 1500);
+      const ms = Math.max(5000, Number(intervalMs ?? snapshotIntervalMs) || 5000);
       session.timer = setInterval(() => { void tick(); }, ms);
       session.timer.unref?.();
       sessions.set(siteId, session);
@@ -192,6 +225,7 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
       }, loginTimeoutMs);
       session.expiry.unref?.();
       browser.on('disconnected', () => {
+        session.disconnected = true;
         if (sessions.get(siteId) === session) void finalize(siteId).catch(() => undefined);
       });
       await mark(siteId, 'logging_in');
@@ -210,7 +244,9 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
   async function finishLogin(siteId) {
     const s = sessions.get(siteId);
     if (!s) return err('AUTH_REQUIRED', '这次登录会话已结束', '重新点「登录」再试一次');
-    const result = await finalize(siteId);
+    const result = await finalize(siteId, { keepOpenOnMissing: true });
+    if (result === 'keep_open') return err('AUTH_REQUIRED', '还没有检测到新的登录信息，登录窗口已保留',
+      '等平台页面完成扫码确认或人工验证，再点「确认已登录」');
     try { await s.browser.close(); } catch { /* 已关闭 */ }
     if (result === 'saved') return ok({ site_id: siteId, path: s.target, status: 'valid' });
     return err('AUTH_REQUIRED', '还没有检测到新的登录信息',
@@ -218,7 +254,7 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
   }
 
   /** 取消：丢弃本次快照，不覆盖已有的有效登录态。 */
-  async function cancelLogin(siteId, { silent = false } = {}) {
+  async function cancelLogin(siteId) {
     const s = sessions.get(siteId);
     if (!s) return ok();
     if (s.finalized) return err('AUTH_REQUIRED', '登录态正在保存', '等待保存完成后查看登录状态');
@@ -228,20 +264,27 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
     clearTimeout(s.expiry);
     sessions.delete(siteId);
     try { await s.browser.close(); } catch { /* 已关闭 */ }
-    if (!silent) await mark(siteId, s.prevStatus || 'unknown');
+    await mark(siteId, s.prevStatus || 'unknown');
     return ok();
   }
 
-  /** 挑战页判定：只依据站点规则配置的提示词；未配置一律不判定，不虚构特征。 */
-  async function looksLikeChallenge(page, rule) {
-    const hints = rule?.challenge_hints || [];
-    if (!hints.length) return false;
-    for (const hint of hints) {
+  /** 返回命中的验证信号，避免在诊断记录中保存完整 URL 或网页内容。 */
+  async function challengeSignal(page, rule) {
+    if (/(?:^|\/)_____tmd_____\/punish(?:\/|$)/u.test(new URL(page.url()).pathname)) return '验证页地址';
+    const signals = [
+      ...(rule?.challenge_hints || []).map((hint) => [hint, '站点配置的验证提示']),
+      ['.baxia-dialog', '可见的 Baxia 验证弹层'],
+      ['iframe[src*="_____tmd_____/punish"], iframe[src*="action=captcha"]', '可见的验证码框架'],
+    ];
+    for (const [hint, signal] of signals) {
       try {
-        if (typeof hint === 'string' && (await page.locator(hint).count()) > 0) return true;
+        if (typeof hint !== 'string') continue;
+        for (const match of await page.locator(hint).all()) {
+          if (await match.isVisible()) return signal;
+        }
       } catch { /* 单个提示词不可用不阻断 */ }
     }
-    return false;
+    return null;
   }
 
   /** 过期页面判定：规则提示选择器 + URL 重定向双路，任一路命中即认为需重新授权。 */
@@ -257,6 +300,6 @@ export function createAuthManager({ repos, sessions = new Map(), snapshotInterva
 
   return Object.freeze({
     status, requireValid, mark, beginLogin, finishLogin, cancelLogin,
-    looksLikeChallenge, looksLikeLoginRequired, sessions,
+    challengeSignal, looksLikeLoginRequired, sessions,
   });
 }

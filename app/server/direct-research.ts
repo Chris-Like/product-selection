@@ -1,4 +1,5 @@
 import { ok, err } from '../core/shared/result.ts';
+import { productImageUrl } from '../core/shared/thumbnail.ts';
 
 const amazonDomains = { US: 'amazon.com', GB: 'amazon.co.uk', DE: 'amazon.de', JP: 'amazon.co.jp' };
 const fastMossCurrencies = { US: 'USD', GB: 'GBP', DE: 'EUR', JP: 'JPY', TH: 'THB', ID: 'IDR', VN: 'VND', MY: 'MYR', PH: 'PHP', SG: 'SGD', MX: 'MXN', BR: 'BRL', ES: 'EUR', FR: 'EUR', IT: 'EUR' };
@@ -40,7 +41,7 @@ export function createDirectResearch({ env = process.env, fetcher = fetch } = {}
       if (!Object.hasOwn(amazonDomains, market)) return failed('不支持此亚马逊站点');
       endpoint = 'https://tool-gateway.linkfox.com/amazon/search';
       body = { keyword, amazonDomain: amazonDomains[market], sort: 'relevanceblender', page: 1, includeSellerSpriteData: false };
-      map = (r) => ({ id: productId(r.asin), title: r.title, url: r.asinUrl,
+      map = (r) => ({ id: productId(r.asin), title: r.title, url: r.asinUrl, image_url: productImageUrl(r.imageUrl),
         price: numeric(r.extractedPrice) ?? numeric(r.price), currency: r.currency, price_type: '页面展示价' });
       tool = 'LinkFox 亚马逊前台搜索';
       window = '查询时的前台搜索结果';
@@ -49,7 +50,7 @@ export function createDirectResearch({ env = process.env, fetcher = fetch } = {}
       if (!Object.hasOwn(fastMossCurrencies, market)) return failed('不支持此 TikTok Shop 站点');
       endpoint = 'https://openapi.fastmoss.com/product/v1/search';
       body = { keywords: keyword, filter: { region: market }, orderby: [{ field: 'day7_units_sold', order: 'desc' }], page: 1, pagesize: limit };
-      map = (r) => ({ id: productId(r.product_id), title: r.title, url: r.tiktok_url, source_url: r.fastmoss_url,
+      map = (r) => ({ id: productId(r.product_id), title: r.title, url: r.tiktok_url, source_url: r.fastmoss_url, image_url: productImageUrl(r.cover),
         price: numeric(r.floor_price), currency: fastMossCurrencies[market], price_type: '最低规格价',
         units_sold: numeric(r.day7_units_sold), sales_basis: 'FastMoss 近 7 天售出件数' });
       tool = 'FastMoss 商品搜索 API';
@@ -60,7 +61,7 @@ export function createDirectResearch({ env = process.env, fetcher = fetch } = {}
       if (/\p{Script=Han}/u.test(keyword)) return failed('Ozon 请填写俄语关键词或商品原文', '例如「органайзер」表示收纳用品');
       endpoint = 'https://tool-gateway.linkfox.com/mpstats/ozon/productSearch';
       body = { keyword };
-      map = (r) => ({ id: productId(r.productId), title: r.title, url: r.productPageUrl });
+      map = (r) => ({ id: productId(r.productId), title: r.title, url: r.productPageUrl, image_url: productImageUrl(r.imageUrl) });
       tool = 'LinkFox MPSTATS Ozon 商品搜索';
       window = '关键词搜索样本（接口未返回销量时间窗）';
       caveat = '该搜索接口只返回商品身份信息，价格和销量需到原页或详情核对。';
@@ -125,7 +126,8 @@ export function createDirectResearch({ env = process.env, fetcher = fetch } = {}
           if (link.protocol === 'https:' && link.hostname === 'detail.1688.com') url = link.href;
         } catch { /* 使用服务返回的商品编号核验原页 */ }
         if (!url && /^\d+$/u.test(id || '')) url = `https://detail.1688.com/offer/${id}.html`;
-        return { id, url, title: string(row.title), supplier: string(row.company), price: numeric(row.price),
+        const imageUrl = productImageUrl(row.imageUrl);
+        return { id, url, ...(imageUrl && { image_url: imageUrl }), title: string(row.title), supplier: string(row.company), price: numeric(row.price),
           currency: string(row.currency) || 'CNY', minimumOrder: numeric(row.quantityBegin), unit: string(row.unit),
           tiers: string(row.quantityPrices), sampleFee: null, shipping: null, match: '规格待核对' };
       }).filter((row) => row.url && row.title);
@@ -167,5 +169,14 @@ export function createDirectResearch({ env = process.env, fetcher = fetch } = {}
     }
   }
 
-  return { status, configure, search, search1688, detail1688 };
+  async function testConnection(provider) {
+    if (!Object.hasOwn(configNames, provider)) return failed('未知的数据源');
+    if (!keys[provider]) return failed(`请先应用 ${configNames[provider]} API Key`);
+    const result = provider === 'linkfox'
+      ? await search1688('桌面收纳盒')
+      : await search({ platform: 'tiktok_shop', market: 'US', query: 'desk organizer', limit: 10 });
+    return result.ok ? ok({ count: result.data?.items.length ?? 0 }) : result;
+  }
+
+  return { status, configure, search, search1688, detail1688, testConnection };
 }

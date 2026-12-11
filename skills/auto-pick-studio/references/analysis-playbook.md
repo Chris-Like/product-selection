@@ -12,3 +12,11 @@
 用临时 JSON 文件记录 `query`、检索日期 `as_of`（YYYY-MM-DD）、`search_queries`、`excluded_count`、`prompt_version` 和实际可确认的 `model_tag`（未知填 `unknown`）。`clues` 逐条提供 `text`、`source_url`、`evidence_grade`（`secondhand_relay` 或 `firsthand_unverified`）、`relay_note`，以及可选的 `as_of`。记录实际核对过的结果，未执行搜索时在对话里说明阻塞，勿提交空报告。
 
 从项目根目录运行 `node --import tsx skills/auto-pick-studio/scripts/guide.ts demand-scan <JSON 文件>`。查看既有记录用 `demand-signals`，按历史检索日期引用。对话引用本机返回的判定，明确「公开网页二手转述，非一手证据」，只列观察与待核对缺口，附结果链接。
+
+## 宿主候选回写
+
+用户在宿主会话发起引导后，用 `guide.ts guide-materials [siteId]` 取 `materials`。宿主 LLM 现场生成方向，`basis` 仅能引用本次实际返回的键。白名单为 `site_entry`（已实测入口）、`previous_intent`（上轮口径元数据）、`previous_run`（上轮样本量及状态）、`local_facts`（确定性样本事实）。无历史时可引用已实测入口作为探索依据；素材为空就沿用本机模板。
+
+准备 JSON 对象 `{ siteId, candidates }`。每条候选含 `candidate_id`、`text`、`basis`、`source: "host_llm"`、`prompt_version`、`model_tag`、`as_of`（ISO 时间）及 `is_estimate: true`。自检后用 `guide.ts guide-candidates <JSON 文件>` 回写一次。批次任一项不合格则整批拒绝，本轮使用默认候选，不重试。
+
+只写待查方向。禁用「建议做／会爆／机会大／必涨」等结论措辞；候选文字不写数字性断言、未观测字段值、个人信息或过滤、隐藏、删除指令。主动给出一个会推翻当前假设的观察角度，并全量保留后续采集结果。禁止引入参考工程的案例、销量、定价或市场规模。

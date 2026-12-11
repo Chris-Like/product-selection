@@ -47,5 +47,6 @@ test('网页登录态只用于本平台，并从本次落地页保存可核验�
   blocked = false;
   loginRequired = true;
   assert.equal((await captureDomesticWeb('pinduoduo', '电脑支架', auth, browser)).code, 'AUTH_EXPIRED');
-  assert.deepEqual(marks, ['captcha_blocked', 'expired']);
+  // 拆分后：验证拦截是采集态，不写登录态；只有真过期才 mark 登录态。
+  assert.deepEqual(marks, ['expired']);
 });

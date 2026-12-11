@@ -1,6 +1,7 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+title Auto Pick Studio
+cd /d "%~dp0" || goto finish
 call :check_node
 if errorlevel 1 (
   where winget.exe >nul 2>&1
@@ -23,11 +24,11 @@ if errorlevel 1 goto finish
 node --import tsx tools\launch.ts --dependencies-installed
 
 :finish
-if errorlevel 1 (
-  pause
-  exit /b 1
-)
-exit /b 0
+set "launch_status=%ERRORLEVEL%"
+if not "%launch_status%"=="0" echo Launcher exited with code %launch_status%. See the output above.
+echo Press any key to close this window.
+pause >nul
+exit /b %launch_status%
 
 :check_node
 node -e "const [major,minor]=process.versions.node.split('.').map(Number);process.exit(major>20||(major===20&&minor>=12)?0:1)" >nul 2>&1

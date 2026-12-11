@@ -89,7 +89,7 @@ const TABLE = {
   PLAYWRIGHT_MISSING: {
     icon: '⊘',
     message: (s) => `${s} · 自动采集组件还没装好`,
-    hint: () => '在工程目录执行 npm install 安装 Playwright；配置与结果页照常可用',
+    hint: () => '在工程目录执行 npm install，再执行 npx playwright install chromium；也可使用已配置的接口或 Excel 导入',
   },
   AUTH_REQUIRED: {
     icon: '⚠',

@@ -1,7 +1,13 @@
-import { el } from './render.js';
+import { productThumbnail, el } from './render.js';
+import { confirmRemoval } from './confirm-removal.js';
 
 const names = { tiktok_shop: 'TikTok Shop', amazon: '亚马逊', ozon: 'Ozon', taobao: '淘宝' };
 const decisions = { investigate: '继续查证', sample: '准备买样', pause: '暂缓', abandon: '放弃' };
+function candidateReviewStatus(fields) {
+  const confirmed = ['spec', 'retail_price', 'supplier_quote'].filter((key) => fields?.[key]?.trim()).length;
+  return confirmed === 3 ? '三项已核对' : confirmed ? `待补核对（${confirmed}/3）` : '待核对（0/3）';
+}
+
 const opportunities = { buyer: '谁会买', trigger: '什么时候会买', alternative: '现在用什么替代', gap: '可能没被满足的需求',
   next_action: '下一步验证', stop_condition: '什么情况停止' };
 const costs = { target_price: '目标售价', sample_budget: '买样预算', first_order_limit: '首批资金上限', quote: '供应商报价',
@@ -74,15 +80,36 @@ function candidateEditor(candidate, write, linkfoxAvailable) {
   }
   showPlan(candidate.auditPlan);
   const ref = { batchId: candidate.batchId, snapshotId: candidate.snapshotId };
+  let fetchingRetail = false;
   async function auditRetail() {
-    retailStatus.textContent = '正在核对采集记录…';
+    if (fetchingRetail) return false;
+    fetchingRetail = true;
+    retailStatus.textContent = '正在读取商品原页规格与报价…';
     try {
-      const { source, priceBasis, pending } = await write('/api/decision-checklists/audit-retail', ref);
-      retailStatus.textContent = `已核对本机存档 · ${priceBasis} ${source.price ?? '未获取'} · 待核对：${pending.join('、')}`;
-      return true;
+      const { source, detail, priceBasis, pending } = await write('/api/decision-checklists/audit-retail', { ...ref, fetchDetail: true });
+      const updates = [];
+      const existingSpec = fields.spec.input.value.trim();
+      if (detail?.spec && !existingSpec) updates.push([fields.spec.input, detail.spec, '规格']);
+      if (detail?.spec && detail.price && (!existingSpec || existingSpec === detail.spec) && !fields.retail_price.input.value.trim()) {
+        updates.push([fields.retail_price.input, detail.price, '同规格零售价']);
+      }
+      for (const [input, value] of updates) {
+        input.value = value;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.closest('details').open = true;
+      }
+      if (detail) {
+        retailStatus.textContent = updates.length ? `已从原页填入${updates.map(([, , label]) => label).join('、')}，请核对后保存。`
+          : `${detail.message || '本次没有取得可回填的同规格价格。'} 已保存的核对字段保持原值。`;
+        return updates.length > 0;
+      }
+      retailStatus.textContent = `已读取采集存档 · ${priceBasis} ${source.price ?? '未获取'} · 仍需核对：${pending.join('、')}`;
+      return false;
     } catch (error) {
       retailStatus.textContent = error.message;
       return false;
+    } finally {
+      fetchingRetail = false;
     }
   }
   const auto = observation && el('button', { type: 'button', class: 'ghost', text: '自动找货 · 1688', onclick: () => void source1688() });
@@ -100,8 +127,8 @@ function candidateEditor(candidate, write, linkfoxAvailable) {
       });
       showSuppliers(result);
       connectionNotice.hidden = true;
-      queryStatus.textContent = result.items.length ? '查询结果已保存。' : '平台未返回可用货源。';
-      return true;
+      queryStatus.textContent = result.items.length ? '货源线索已保存。请确认同规格和数量档，再填写核对报价。' : '平台未返回可用货源。';
+      return Boolean(result.items.length);
     } catch (error) {
       connectionNotice.hidden = true;
       queryStatus.replaceChildren(error.message, ' ', el('a', { href: '/?view=config#connections', target: '_blank', rel: 'noopener', text: '查看第三方连接' }));
@@ -116,11 +143,15 @@ function candidateEditor(candidate, write, linkfoxAvailable) {
     '本机还没有 LinkFox 连接，可发起检查。', el('a', { href: '/?view=config#connections', target: '_blank', rel: 'noopener', text: '查看第三方连接' }),
   ]);
   const card = el('section', { class: 'candidate-card' }, [
+    observation ? productThumbnail(observation) : null,
     el('h3', { text: observation?.title || (observation ? '商品标题未获取' : '原观察已不可见') }),
-    observation ? el('p', { class: 'hint', text: [sourceLabel, observation.shop, observation.observedAt && new Date(observation.observedAt).toLocaleString('zh-CN')].filter(Boolean).join(' · ') })
+    observation ? el('p', { class: 'hint', text: [sourceLabel, observation.keyword, observation.source, observation.shop, observation.observedAt && new Date(observation.observedAt).toLocaleString('zh-CN')].filter(Boolean).join(' · ') })
       : el('p', { class: 'hint', text: '已填写的核对记录仍可编辑。' }),
-    observation ? el('p', { text: `采集展示价 ${observation.price ?? '待核对'}${observation.priceType ? `（${observation.priceType}）` : ''} · 采集规格 ${observation.spec || '待核对'}` }) : null,
+    observation ? el('p', { text: `来源展示价 ${observation.price ?? '待核对'}${observation.price != null && observation.currency ? ` ${observation.currency}` : ''}${observation.priceType ? `（${observation.priceType}）` : ''} · 来源规格 ${observation.spec || '待核对'}` }) : null,
+    site === '1688' && observation && (observation.minimumOrder != null || observation.tiers)
+      ? el('p', { class: 'hint', text: [observation.minimumOrder == null ? '' : `${observation.minimumOrder} ${observation.unit || ''}起批`, observation.tiers].filter(Boolean).join(' · ') }) : null,
     source,
+    observation && source && site !== '1688' ? el('button', { type: 'button', class: 'ghost', text: '获取规格与零售价', onclick: () => void auditRetail() }) : null,
     auto, connectionNotice,
     auto ? el('p', { class: 'hint', text: '每次查询一页，LinkFox 官方标注约消耗 9 算力。' }) : null,
     retailStatus, queryStatus, supplierFallback, supplierResults, guidance,
@@ -181,7 +212,7 @@ function automaticAudit(candidates, prepareTarget, write) {
         feedback.textContent = `正在核对第 ${index + 1} / ${steps.length} 项…`;
         if (await step()) completed++;
       }
-      feedback.textContent = steps.length ? `本轮完成 ${completed} / ${steps.length} 项。未完成原因见对应项目。` : '当前没有选中的可核对项目。';
+      feedback.textContent = steps.length ? `本轮得到 ${completed} / ${steps.length} 项可用证据或建议。各商品的核对状态以已填写字段为准。` : '当前没有选中的可核对项目。';
     } catch (error) {
       feedback.textContent = error.message;
     } finally {
@@ -192,7 +223,7 @@ function automaticAudit(candidates, prepareTarget, write) {
     }
   }
   const run = el('button', { type: 'button', class: 'ghost', text: '运行所选项', disabled: true, onclick: () => void execute(false) });
-  const full = el('button', { type: 'button', text: '一键核对候选', disabled: retail.disabled, onclick: () => void execute(true) });
+  const full = el('button', { type: 'button', text: '查找核对证据', disabled: retail.disabled, onclick: () => void execute(true) });
   function update() {
     if (running) return;
     const count = candidates.filter(({ card, observation }) => card.isConnected && observation).length;
@@ -330,6 +361,67 @@ function decisionPanel(record, commit) {
   ]);
 }
 
+export async function renderSavedChecklists(container, request, write, assistantSessionId) {
+  const status = el('p', { role: 'status', text: '正在读取已保存的核对清单…' });
+  const rows = el('tbody');
+  const columns = ['图片', '商品名称', '选品关键词', '平台', '商品链接', '规格', '价格 / 报价', '起订量', '商品核对状态', '样品结果', '清单决定', '所属清单', '操作'];
+  const table = el('table', { class: 'saved-products-table', 'aria-label': '已保存商品明细' }, [
+    el('thead', {}, [el('tr', {}, columns.map((text) => el('th', { scope: 'col', text })))]), rows,
+  ]);
+  const wrap = el('div', { class: 'checklist-table-wrap', tabindex: '0', 'aria-label': '横向滚动查看商品明细' }, [table]);
+  container.replaceChildren(status, wrap);
+  const records = await request('/api/decision-checklists').catch((error) => {
+    status.textContent = error.message || '暂时无法读取核对清单。';
+    return null;
+  });
+  if (!records || !status.isConnected) return;
+  const cell = (text) => el('td', { text: text == null || text === '' ? '—' : text });
+  function draw() {
+    rows.replaceChildren(...records.flatMap((record) => {
+      const params = new URLSearchParams({ checklist: record.id });
+      const session = record.assistant_session_id || assistantSessionId;
+      if (session) params.set('assistant', session);
+      const candidates = record.candidates || [];
+      const remove = el('button', { type: 'button', class: 'ghost danger', text: '删除清单', 'aria-label': `删除 ${record.title}`,
+        onclick: () => confirmRemoval('删除这份核对清单？', `清单「${record.title}」及其中保存的核对记录会从列表移除。`, remove, async () => {
+          await write('/api/decision-checklists/delete', { id: record.id, expectedVersion: record.version });
+          records.splice(records.indexOf(record), 1);
+          draw();
+          status.textContent = '已删除核对清单。';
+          return rows.querySelector('a') || container;
+        }) });
+      return (candidates.length ? candidates : [null]).map((candidate, index) => {
+        const observation = candidate?.observation;
+        const fields = candidate?.fields;
+        const platform = observation?.site;
+        const observedPrice = observation?.price == null ? '' : [observation.price, observation.currency].filter(Boolean).join(' ');
+        const url = observation?.url;
+        return el('tr', {}, [
+          observation ? el('td', {}, [productThumbnail(observation)]) : cell(null),
+          el('th', { scope: 'row', text: observation?.title || (candidate ? '原观察已不可见' : '暂无候选商品') }),
+          cell(observation?.keyword),
+          cell(names[platform] || platform),
+          /^https:\/\//iu.test(url || '') ? el('td', {}, [el('a', { href: url, target: '_blank', rel: 'noopener noreferrer', text: '打开原页' })]) : cell(null),
+          cell(fields?.spec || observation?.spec),
+          cell([fields?.retail_price || observedPrice, fields?.supplier_quote].filter(Boolean).join(' / ')),
+          cell(fields?.minimum_order || (observation?.minimumOrder == null ? '' : [observation.minimumOrder, observation.unit].filter(Boolean).join(' '))),
+          cell(candidate ? candidateReviewStatus(fields) : null),
+          cell(fields?.sample_result),
+          cell(decisions[record.decision] || '尚未决定'),
+          cell(record.title),
+          el('td', {}, [el('div', { class: 'inline-actions' }, [
+            el('a', { href: `/?${params}#checklists`, text: '详情 / 编辑' }), index === 0 ? remove : null,
+          ])]),
+        ]);
+      });
+    }));
+    table.hidden = !records.length;
+    const count = records.reduce((sum, item) => sum + (item.candidates?.length || 0), 0);
+    status.textContent = records.length ? `已保存 ${count} 件商品，来自 ${records.length} 份核对清单。` : '暂无已保存的核对清单。';
+  }
+  draw();
+}
+
 export async function renderChecklists(container, request, write, seed = {}) {
   const status = el('p', { role: 'status', 'data-checklists-loading': '', text: '正在读取核对清单…' });
   container.replaceChildren(status);
@@ -457,7 +549,8 @@ export async function renderChecklists(container, request, write, seed = {}) {
         save.disabled = true;
         try {
           const saved = await write('/api/decision-checklists', {
-            id: record.id, expectedVersion: record.version || 0, title: title.input.value, platform: platform.value, batchId: record.batch_id,
+            id: record.id, expectedVersion: record.version || 0, title: title.input.value,
+            assistantSessionId: record.assistant_session_id || (!record.id ? seed.assistantSessionId : undefined), platform: platform.value, batchId: record.batch_id,
             market: market.input.value, sourceNote: source.input.value, decision: decision.value, reportId: report.value,
             fields: Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, value.input.value])),
             dismissedStopDrafts: [...dismissedStopDrafts],
@@ -469,12 +562,17 @@ export async function renderChecklists(container, request, write, seed = {}) {
           showList();
           draw(saved, step);
           editor.querySelector('.checklist-actions button:last-child').focus();
-          status.textContent = '核对清单已保存。';
+          status.replaceChildren('核对清单已保存。 ', el('a', { href: '#saved-checklists', text: '查看已保存的核对清单',
+            onclick: (event) => {
+              if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              document.querySelector('[data-workspace-link="saved-checklists"]')?.click();
+            } }));
         } catch (error) { status.textContent = error.message; }
         finally { busy = false; save.disabled = false; }
       } });
       const reportLink = record.report && el('a', {
-        href: `/?report=${encodeURIComponent(record.report.id)}#${({ tiktok_shop: 'tiktok_shop', amazon: 'amazon', ozon: 'ozon' })[record.report.platform] || 'retail-research'}`,
+        href: `/?report=${encodeURIComponent(record.report.id)}#${({ tiktok_shop: 'tiktok_shop', amazon: 'amazon', ozon: 'ozon', '1688': '1688' })[record.report.platform] || 'retail-research'}`,
         target: '_blank', rel: 'noopener', text: '打开已关联报告',
       });
       const evidenceLabel = record.demand === 'target_market_signal'
@@ -609,7 +707,7 @@ export async function renderChecklists(container, request, write, seed = {}) {
         const rows = candidates.filter(({ card }) => card.isConnected);
         comparison.replaceChildren(...(rows.length ? [el('div', { class: 'checklist-table-wrap' }, [
           el('table', { 'aria-label': '候选商品对照' }, [
-            el('thead', {}, [el('tr', {}, ['候选商品', '采集展示价', '已核对规格', '同规格零售价', '已核对货源报价']
+            el('thead', {}, [el('tr', {}, ['候选商品', '商品核对状态', '采集展示价', '已核对规格', '同规格零售价', '已核对货源报价']
               .map((label) => el('th', { scope: 'col', text: label })))]),
             el('tbody', {}, rows.map(({ observation, value, card }) => {
               const current = value().fields;
@@ -622,6 +720,7 @@ export async function renderChecklists(container, request, write, seed = {}) {
                   detail.open = true;
                   detail.querySelector('input').focus();
                 } })]),
+                el('td', { text: candidateReviewStatus(current) }),
                 el('td', { text: price == null ? '未获取' : `${price}${searchCard ? '（整数部分）' : ''}` }),
                 el('td', { text: current.spec || '待核对' }),
                 el('td', { text: current.retail_price || '待核对' }),
@@ -648,7 +747,9 @@ export async function renderChecklists(container, request, write, seed = {}) {
     showList();
     status.textContent = '';
     container.replaceChildren(history, editor, status);
-    draw(seed.title ? seed : records[0] || {});
+    const selected = seed.id ? records.find(({ id }) => id === seed.id) : null;
+    draw(selected || (seed.title ? seed : records[0]) || {}, seed.candidates?.length ? 1 : 0);
+    if (seed.id && !selected) status.textContent = '找不到链接所指的核对清单。';
   } catch (error) {
     status.removeAttribute('data-checklists-loading');
     status.textContent = error.message;

@@ -1,8 +1,10 @@
 /** 触发一轮采集（与页面「采集」按钮共用同一入口）。需先运行 start.ts。 */
-const port = Number(process.env.AUTO_PICK_PORT || 17860); // 示例值，待确认
-const base = `http://127.0.0.1:${port}`;
+import { findRunningService } from '../../../app/server/service-instance.ts';
 
 try {
+  const service = await findRunningService();
+  if (!service) throw new Error('本机服务未启动');
+  const { base } = service;
   const boot = await fetch(`${base}/api/bootstrap`);
   const token = (await boot.json()).data?.token;
   const r = await fetch(`${base}/api/capture`, {

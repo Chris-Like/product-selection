@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DEFAULT_PORT, PATHS } from '../app/store/paths.ts';
+import { findRunningService } from '../app/server/service-instance.ts';
 
 const windows = process.platform === 'win32';
 const cmd = process.env.ComSpec || 'cmd.exe';
@@ -49,24 +50,32 @@ async function openBrowser(url) {
   }
 }
 
+async function openRunningService(port) {
+  const url = `http://127.0.0.1:${port}/assistant.html`;
+  console.log(`选品台服务已在运行：${url}`);
+  console.log('浏览器将连接已有服务。本窗口用于启动检查，关闭本窗口后已有服务会继续运行。');
+  await openBrowser(url);
+}
+
 async function launch() {
   if (major < 20 || (major === 20 && minor < 12)) throw new Error('请先安装 Node.js 20.12 或更新版本（含 npm）。');
   const port = Number(process.env.AUTO_PICK_PORT || DEFAULT_PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AUTO_PICK_PORT 必须是 1–65535 之间的整数。');
-  const url = `http://127.0.0.1:${port}/assistant.html`;
-  const response = await fetch(url, { signal: AbortSignal.timeout(2000), redirect: 'manual' }).catch(() => null);
-  if (response) {
-    const page = await response.text();
-    if (!response.ok || !page.includes('id="assistant-workbench"')) {
-      throw new Error(`端口 ${port} 已被其他程序占用，请关闭该程序或设置 AUTO_PICK_PORT。`);
-    }
-    console.log(`选品台已在运行：${url}`);
-    await openBrowser(url);
+  const current = await findRunningService();
+  if (current) {
+    await openRunningService(current.port);
     return;
   }
+  const url = `http://127.0.0.1:${port}/assistant.html`;
   if (!(await prepareDependencies())) return;
   const { startServer } = await import('../app/server/index.ts');
-  await startServer({ port });
+  try {
+    await startServer({ port });
+  } catch (error) {
+    if (error.code !== 'SERVICE_ALREADY_RUNNING') throw error;
+    await openRunningService(error.port);
+    return;
+  }
   console.log(`选品台已启动：${url}\n请保持此窗口打开。按 Ctrl+C 停止服务。`);
   await openBrowser(url);
 }

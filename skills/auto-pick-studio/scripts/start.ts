@@ -7,10 +7,10 @@ try {
   console.log('页面配置站点 → 重建登录态 → 点「采集」。按 Ctrl+C 停止。');
 } catch (e) {
   const msg = String(e && e.message ? e.message : e);
-  if (msg.includes('EADDRINUSE')) {
-    console.error('端口被占用了。换一个端口再启动，例如 AUTO_PICK_PORT=17861 node --import tsx skills/auto-pick-studio/scripts/start.ts');
+  if (e.code === 'SERVICE_ALREADY_RUNNING') {
+    console.log(`复用已运行的选品台：http://127.0.0.1:${e.port}/`);
   } else {
-    console.error(`启动失败：${msg}`);
+    console.error(`启动失败：${e.code === 'EADDRINUSE' ? '端口已被其他程序占用' : msg}`);
+    process.exitCode = 1;
   }
-  process.exitCode = 1;
 }

@@ -8,7 +8,6 @@ import { codexCommand } from './codex-executable.ts';
 
 const b64 = (value) => Buffer.from(value, 'utf8').toString('base64');
 const run = promisify(execFile);
-export const assistantHost = (value) => value === 'workbuddy' ? 'workbuddy' : 'codex';
 
 export function workBuddyLink(prompt, { appId, kid, key }) {
   const message = b64(JSON.stringify({
@@ -26,27 +25,32 @@ export function workBuddyLink(prompt, { appId, kid, key }) {
   return `https://workbuddy.cn/app/open-deeplink?${new URLSearchParams(packet)}`;
 }
 
-export function createAssistantHost(settings, workspace, env = process.env) {
+export function createAssistantHost(settings, workspace, env = process.env, execPath = process.execPath) {
+  const launchedInWorkBuddy = env.AUTO_PICK_LAUNCH_HOST === 'workbuddy'
+    || /(?:^|[/\\])\.workbuddy[/\\]binaries[/\\]node(?:[/\\]|$)/iu.test(execPath);
   const appId = env.AUTO_PICK_WORKBUDDY_APP_ID?.trim();
   const kid = env.AUTO_PICK_WORKBUDDY_KEY_ID?.trim();
   const keyFile = env.AUTO_PICK_WORKBUDDY_KEY_FILE?.trim();
   let key;
   async function status() {
     const { data } = await settings.get();
-    const host = assistantHost(data?.assistant_host);
-    if (host === 'codex') return ok({ host, mode: 'prefill', workspace });
+    const preference = ['codex', 'workbuddy'].includes(data?.assistant_host) ? data.assistant_host : 'auto';
+    const launchHost = launchedInWorkBuddy ? 'workbuddy' : 'codex';
+    const host = preference === 'auto' ? launchHost : preference;
+    const selection = { host, preference, launch_host: launchHost };
+    if (host === 'codex') return ok({ ...selection, mode: 'prefill', workspace });
     if (appId && kid && keyFile && isAbsolute(keyFile)) {
       try {
         key ||= createPrivateKey(await readFile(keyFile));
         if (key.asymmetricKeyType === 'rsa' && key.asymmetricKeyDetails?.modulusLength === 2048) {
-          return ok({ host, mode: 'prefill' });
+          return ok({ ...selection, mode: 'prefill' });
         }
       } catch { /* 密钥文件可能尚未部署 */ }
     }
-    return ok({ host, mode: 'manual' });
+    return ok({ ...selection, mode: 'manual' });
   }
   async function update(host) {
-    if (!['codex', 'workbuddy'].includes(host)) return err('STORAGE_FAILED', '请选择 Codex 或 WorkBuddy', '检查基础配置中的 AI 选项');
+    if (!['auto', 'codex', 'workbuddy'].includes(host)) return err('STORAGE_FAILED', '请选择自动、Codex 或 WorkBuddy', '检查基础配置中的 AI 选项');
     const result = await settings.patch({ assistant_host: host });
     return result?.ok === false ? result : status();
   }
@@ -59,6 +63,7 @@ export function createAssistantHost(settings, workspace, env = process.env) {
     return ok({ url: workBuddyLink(prompt, { appId, kid, key }) });
   }
   async function fastMossStatus() {
+    if ((await status()).data?.host === 'workbuddy') return ok({ state: 'workbuddy' });
     try {
       const { file, prefixArgs } = await codexCommand(env);
       const { stdout } = await run(file, [...prefixArgs, 'mcp', 'list', '--json'],

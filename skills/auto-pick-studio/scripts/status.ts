@@ -1,8 +1,10 @@
 /** 查看任务态与逐站状态。需先运行 start.ts。 */
-const port = Number(process.env.AUTO_PICK_PORT || 17860); // 示例值，待确认
-const base = `http://127.0.0.1:${port}`;
+import { findRunningService } from '../../../app/server/service-instance.ts';
 
 try {
+  const service = await findRunningService();
+  if (!service) throw new Error('本机服务未启动');
+  const { base } = service;
   const [stateR, taskR, sitesR] = await Promise.all([
     fetch(`${base}/api/state`),
     fetch(`${base}/api/capture/status`),

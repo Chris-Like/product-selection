@@ -27,6 +27,7 @@ const K = {
   idxPending: 'idx:pending',
   rule: (site, version) => `rule:${site}:${version}`,
   run: (id) => `run:${id}`,
+  purgedRun: (id) => `purged-run:${id}`,
   idxRuns: 'idx:runs',
   settings: 'settings',
   page: (pageId) => `page:${pageId}`,
@@ -307,6 +308,7 @@ export function createFileStore({ paths }) {
         }
       }
       if (wholeRun) {
+        db.kv[K.purgedRun(batchId)] = true;
         delete db.kv[batchIndex];
         delete db.kv[K.run(batchId)];
         delete db.kv[K.batch(batchId)];
@@ -489,6 +491,10 @@ export function createFileStore({ paths }) {
       return ok(list.length ? list[list.length - 1] : null);
     },
     async find(id) { return ok(db.kv[K.run(id)] || null); },
+    async wasPurged(id) {
+      return db.kv[K.purgedRun(id)] === true || Object.entries(db.kv).some(([key, result]) =>
+        key.startsWith('cmd:done:') && result?.ok && result.data?.kind === 'run' && result.data.batchId === id);
+    },
   };
 
   const AnalysisRepository = {

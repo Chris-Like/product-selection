@@ -9,12 +9,27 @@ test('宿主选择保存，已有配置默认 Codex，WorkBuddy 缺少注册配�
   const service = createAssistantHost({
     get: async () => ok(settings),
     patch: async (delta) => { Object.assign(settings, delta); return ok(settings); },
-  }, 'C:/example/auto-pick-studio', {});
-  assert.deepEqual((await service.status()).data, { host: 'codex', mode: 'prefill', workspace: 'C:/example/auto-pick-studio' });
+  }, 'C:/example/auto-pick-studio', {}, 'C:/Program Files/nodejs/node.exe');
+  assert.deepEqual((await service.status()).data, { host: 'codex', preference: 'auto', launch_host: 'codex', mode: 'prefill', workspace: 'C:/example/auto-pick-studio' });
   assert.equal((await service.update('bad')).ok, false);
-  assert.deepEqual((await service.update('workbuddy')).data, { host: 'workbuddy', mode: 'manual' });
+  assert.deepEqual((await service.update('workbuddy')).data, { host: 'workbuddy', preference: 'workbuddy', launch_host: 'codex', mode: 'manual' });
   assert.equal(settings.assistant_host, 'workbuddy');
   assert.equal((await service.workBuddy('20 元以内的文具')).ok, false);
+});
+
+test('手动选择优先，只有自动模式才按启动环境选择宿主', async () => {
+  const settings = { assistant_host: 'auto' };
+  const repository = { get: async () => ok(settings),
+    patch: async (delta) => ok(Object.assign(settings, delta)) };
+  const bundled = createAssistantHost(repository, 'C:/example', {}, 'C:\\Users\\test\\.workbuddy\\binaries\\node\\22\\node.exe');
+  assert.deepEqual((await bundled.status()).data, { host: 'workbuddy', preference: 'auto', mode: 'manual', launch_host: 'workbuddy' });
+  assert.equal((await bundled.fastMossStatus()).data.state, 'workbuddy');
+  assert.equal((await bundled.update('codex')).data.host, 'codex');
+  assert.equal((await bundled.status()).data.preference, 'codex');
+  const native = createAssistantHost(repository, 'C:/example', {}, 'C:/Program Files/nodejs/node.exe');
+  assert.equal((await native.update('workbuddy')).data.host, 'workbuddy');
+  assert.equal((await bundled.update('auto')).data.host, 'workbuddy');
+  assert.equal((await native.status()).data.host, 'codex');
 });
 
 test('WorkBuddy 预填链接保留中文需求且签名可用公钥验证', () => {

@@ -1,4 +1,4 @@
-import { el } from './render.js';
+import { el, productThumbnail } from './render.js';
 
 export const platforms = {
   taobao: { name: '淘宝', role: '国内零售', markets: ['CN'] },
@@ -71,58 +71,89 @@ function productLink(item) {
   return el('strong', { text: item.title_zh || item.title });
 }
 
-export function platformCards(container, selection, request, endpoint, configUrl) {
+export function platformCards(container, selection, request, endpoint, configUrl, sessionId, onStatus = () => {}) {
   const cards = selection.filter(({ platform }) => platform !== 'taobao').map(({ platform, market }) => {
     const { name, role } = platforms[platform];
     const term = el('input', { 'aria-label': `${name} 搜索词`, maxlength: platform === '1688' ? 50 : 80 });
     term.placeholder = platform === 'ozon' ? '填写俄语商品词' : platform === '1688' ? '填写中文商品词' : '填写目标站商品词';
     const status = el('p', { class: 'hint', role: 'status', text: '待查询' });
     const output = el('div');
+    const method = platform === '1688' ? el('select', { 'aria-label': '1688 查询方式' }, [
+      el('option', { value: 'auto', text: '自动选择' }), el('option', { value: 'web', text: '网页登录态' }),
+      el('option', { value: 'linkfox', text: 'LinkFox 接口' }),
+    ]) : null;
     const details = el('details', {}, [el('summary', { text: '编辑此平台搜索词' }), term]);
     let edited = false;
     let running = false;
     let answered = false;
+    let visible = false;
+    let state = 'idle';
+    let latest;
+    let previous;
     term.addEventListener('input', () => { edited = true; });
     const button = el('button', { type: 'button', class: 'ghost', text: '查询', 'aria-label': `查询 ${name}`, onclick: () => void run() });
     function paint(result) {
       if (!result) return;
-      const pending = result.state === 'running';
+      state = result.state;
+      const pending = state === 'running';
+      if (!pending || result.previous?.items?.length) visible = true;
       if (!pending) answered = true;
-      button.disabled = pending;
+      button.disabled = term.disabled = pending;
+      if (method) { method.disabled = pending; if (result.method) method.value = result.method; }
       if (result.query && !edited) term.value = result.query;
       button.textContent = pending ? '正在查询' : '重新查询';
-      status.replaceChildren(result.state === 'done' ? `已返回 ${result.data.items.length} 条`
-        : result.state === 'empty' ? '查询完成，平台未返回结果'
-          : pending ? '正在查询…' : result.message || '查询未完成');
-      if (result.state === 'failed') status.append(' ', el('a', { href: configUrl(platform), target: '_blank', rel: 'noopener', text: '查看授权' }));
-      const data = result.data?.items?.length ? result.data : result.previous;
+      const summary = result.state === 'done' ? `本轮找到 ${result.data.items.length} 条`
+        : result.state === 'empty' ? '本轮没有匹配结果' : pending ? '正在查询…' : result.message || '查询未完成';
+      status.replaceChildren([result.query, summary].filter(Boolean).join(' · '));
+      if (result.state === 'failed') {
+        const connectionIssue = result.code?.startsWith('LINKFOX_') || !['1688', 'pinduoduo', 'douyin', 'xiaohongshu'].includes(platform);
+        if (['1688', 'pinduoduo', 'douyin', 'xiaohongshu'].includes(platform)) {
+          const params = new URLSearchParams({ assistant: sessionId || '', fallback: 'import' });
+          status.append(' ', el('a', { href: `/?${params}#${platform}`, text: '改用 Excel 导入' }));
+        }
+        status.append(' ', el('a', { href: connectionIssue ? '/?view=config#connections' : configUrl(platform),
+          target: '_blank', rel: 'noopener', text: connectionIssue ? '查看数据连接' : '查看平台设置' }));
+      }
+      const current = !pending && result.data?.items?.length ? result.data : null;
+      previous = current || result.previous || previous;
+      const data = current || previous;
+      latest = { platform, state, query: result.query, count: current?.items.length, message: result.message,
+        reportId: data?.id, historical: !current };
+      updateVisibility();
       if (!data?.items?.length) {
         if (!pending) output.replaceChildren();
         return;
       }
-      const view = data.provider === 'retail_web' ? platform : platform === '1688' ? 'linkfox-research' : platform;
+      const params = new URLSearchParams({ report: data.id || '', assistant: sessionId || '' });
       output.replaceChildren(
-        el('p', { class: 'hint', text: [result.previous ? '上次查询结果' : '', data.tool, data.query || data.keyword, data.window || '首页面', data.coverage].filter(Boolean).join(' · ') }),
+        ...(data.id ? [el('a', { href: `/?${params}#${platform}`, text: current ? '查看本轮结果' : '查看上次结果' })] : []),
+        el('p', { class: 'hint', text: [current ? '' : '上次查询结果', data.tool, data.query || data.keyword, data.window || '首页面', data.coverage].filter(Boolean).join(' · ') }),
         el('ol', {}, data.items.map((item) => el('li', {}, [
-          item.thumbnail ? el('img', { class: 'product-thumbnail', src: item.thumbnail, alt: '', loading: 'lazy', width: 52, height: 52 }) : null, productLink(item),
-          el('p', { class: 'hint', text: [item.supplier, item.price == null ? '' : `${item.price} ${item.currency || ''}（${item.price_type || '展示批发价'}）`,
+          productThumbnail(item), productLink(item),
+          el('p', { class: 'hint', text: [item.supplier, item.price == null ? '' : `${item.price} ${item.currency || ''}（${item.price_type || (platform === '1688' ? '展示批发价' : '展示价')}）`,
             item.minimumOrder == null ? '' : `${item.minimumOrder} ${item.unit || ''}起批`, item.tiers,
             item.sales_basis && item.units_sold != null ? `${item.sales_basis}：${item.units_sold}` : '', item.spec].filter(Boolean).join(' · ') }),
         ]))),
-        ...(data.id ? [el('a', { href: `/?report=${encodeURIComponent(data.id)}#${view}`, text: '在工作台查看报告' })] : []),
       );
     }
     async function run() {
       if (running || button.disabled) return;
       const query = term.value.trim();
-      if (!query) { details.open = true; term.focus(); status.textContent = '请填写搜索词。'; return; }
+      if (!query) {
+        state = 'failed';
+        visible = true;
+        updateVisibility();
+        details.open = true;
+        term.focus();
+        status.textContent = '请填写搜索词。';
+        return;
+      }
       running = true;
       paint({ state: 'running', query });
       try {
-        paint(await request(endpoint, { action: 'platform-query', platform, query }));
+        paint(await request(endpoint, { action: 'platform-query', platform, query, method: method?.value }));
       } catch (error) {
-        status.textContent = error.message;
-        button.textContent = '重新查询';
+        paint({ state: 'failed', query, message: error.message });
       } finally {
         running = false;
         button.disabled = false;
@@ -130,19 +161,28 @@ export function platformCards(container, selection, request, endpoint, configUrl
     }
     const element = el('article', { class: 'assistant-platform-result' }, [
       el('h3', { text: `${name} · ${regions[market] || market}` }),
-      el('p', { class: 'hint', text: role }), details, button, status, output,
+      el('p', { class: 'hint', text: role }), details,
+      method ? el('label', {}, ['查询方式 ', method]) : null, button, status, output,
     ]);
-    return { platform, element, paint, runFirst: () => answered ? undefined : run(), seed: (query, force) => {
+    return { platform, element, paint, summary: () => latest || { platform, state },
+      setMethod: (value) => { if (method && !method.disabled) method.value = value; }, focus: () => button.focus(), isVisible: () => visible, runFirst: () => answered ? undefined : run(), seed: (query, force) => {
       if (!edited && !running && !answered && (force || !term.value)) term.value = query.slice(0, term.maxLength);
     } };
   });
   container.replaceChildren(...(cards.length ? [
-    el('h2', { text: '其他平台结果' }),
+    el('h2', { id: 'platform-results-title', text: '平台采集结果' }),
     el('p', { class: 'hint', text: '每个平台用一个可编辑搜索词查询一页。1688 可能消耗 LinkFox 算力。' }),
     el('div', { class: 'assistant-platform-grid' }, cards.map(({ element }) => element)),
   ] : []));
-  container.hidden = !cards.length;
+  function updateVisibility() {
+    for (const card of cards) card.element.hidden = !card.isVisible();
+    container.hidden = !cards.some((card) => card.isVisible());
+    onStatus(cards.map(({ summary }) => summary()));
+  }
+  updateVisibility();
   return {
+    focus: (platform) => cards.find((card) => card.platform === platform)?.focus(),
+    setMethod: (platform, method) => cards.find((card) => card.platform === platform)?.setMethod(method),
     seed: (query, force = false) => cards.forEach((card) => card.seed(query, force)),
     paint: (results) => cards.forEach((card) => card.paint(results[card.platform])),
     start: () => Promise.allSettled(cards.map((card) => card.runFirst())),

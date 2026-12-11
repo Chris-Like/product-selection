@@ -71,7 +71,7 @@ export async function captureDomesticWeb(site: DomesticWebSite, query: string, a
         })),
     }));
     if (/验证码|安全验证|访问受限|滑块验证|captcha|verify/iu.test(visible.text) || /(?:captcha|verify|punish)/iu.test(pageUrl.pathname)) {
-      await auth.mark(site, 'captcha_blocked');
+      // 采集态拦截只回传 CAPTCHA_BLOCKED，不写登录态 auth_status。
       return problem('CAPTCHA_BLOCKED', `${name}要求人工验证，本轮未采集`, '在基础配置完成验证后再试');
     }
     if (/(?:^|\.)(?:login|passport|signin)\./iu.test(pageUrl.hostname) ||

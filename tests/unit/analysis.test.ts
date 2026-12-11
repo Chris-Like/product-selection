@@ -206,7 +206,10 @@ test('需求卡先预览再确认，修改后的搜索词成为执行计划', as
   assert.equal((await s.confirmPlan({ sessionId, expectedVersion: 3 })).ok, false);
   const confirmed = await s.confirmPlan({ sessionId, expectedVersion: 4 });
   assert.equal(confirmed.data.plan.max_price, 50);
-  assert.equal(new URL(confirmed.data.plan.units[0].entry_url).searchParams.get('q'), '床边挂篮，免打孔');
+  const entryUrl = confirmed.data.plan.units[0].entry_url;
+  assert.equal(new URL(entryUrl).searchParams.get('q'), '床边挂篮，免打孔');
+  assert.equal(entryUrl.includes('+'), false, '空格必须编码为 %20，避免淘宝把 + 再编码成字面加号');
+  assert.equal(decodeURIComponent(entryUrl.split('q=')[1]), '床边挂篮，免打孔');
 });
 
 test('Codex 可在同一草案回写建议，保留预算、平台、目的和本轮偏好', async () => {
@@ -387,6 +390,51 @@ test('宿主同一任务最多三问，目标站点和搜索词补齐后才确�
   const updated = await s.updateInterviewScope({ sessionId: session.session_id, expectedVersion: session.version, targetSite: 'taobao', queries: ['薄桌板理线夹'] });
   assert.equal(updated.data.draft.unknown.includes('目标站点待核对'), false);
   assert.equal((await s.confirmPlan({ sessionId: session.session_id, expectedVersion: updated.data.session.version })).ok, true);
+});
+
+test('第 3 问结束后宿主 guided_plan 可覆盖本机草案，用户手工保存后不可覆盖', async () => {
+  const s = make();
+  await s.setMode('agent_assisted');
+  const started = await s.startAgentResearch({ taskType: 'direction_validation' });
+  const sessionId = started.data.session.session_id;
+  let session = started.data.session;
+  for (let n = 0; n < 3; n += 1) {
+    const asked = await s.applyAgentGuidance({ sessionId, expectedVersion: session.version,
+      guidance: { type: 'question', field: n ? `field_${n}` : 'direction_text', question: '一个会改变检索的问题' } });
+    assert.equal(asked.ok, true);
+    const answer = await s.acceptAgentAnswer({ sessionId, expectedVersion: asked.data.session.version, answer: '办公室桌面摆件' });
+    session = answer.data.session;
+  }
+  assert.equal(session.state, 'plan_draft');
+  const before = await s.getResearch(sessionId);
+  assert.equal(before.data.draft.interview_stopped, true);
+  assert.equal(before.data.draft.requirements, undefined);
+
+  const staged = await s.applyAgentGuidance({ sessionId, expectedVersion: session.version,
+    guidance: { type: 'guided_plan', requirements: '工位情绪装饰，验证细分需求',
+      queries: ['办公室桌面摆件 治愈系', '工位绿植摆件 免打孔'] } });
+  assert.equal(staged.ok, true);
+  assert.equal(staged.data.session.state, 'requirements_ready');
+  assert.equal(staged.data.draft.requirements, '工位情绪装饰，验证细分需求');
+  assert.deepEqual(staged.data.draft.queries, ['办公室桌面摆件 治愈系', '工位绿植摆件 免打孔']);
+
+  const other = make();
+  await other.setMode('agent_assisted');
+  const started2 = await other.startAgentResearch({ taskType: 'direction_validation' });
+  const sid2 = started2.data.session.session_id;
+  let session2 = started2.data.session;
+  for (let n = 0; n < 3; n += 1) {
+    const asked = await other.applyAgentGuidance({ sessionId: sid2, expectedVersion: session2.version,
+      guidance: { type: 'question', field: n ? `field_${n}` : 'direction_text', question: '一个问题' } });
+    session2 = (await other.acceptAgentAnswer({ sessionId: sid2, expectedVersion: asked.data.session.version, answer: '连衣裙' })).data.session;
+  }
+  const scoped = await other.updateInterviewScope({ sessionId: sid2, expectedVersion: session2.version,
+    targetSite: 'taobao', queries: ['小个子通勤连衣裙'] });
+  assert.equal(scoped.data.draft.scope_edited, true);
+  const rejected = await other.applyAgentGuidance({ sessionId: sid2, expectedVersion: scoped.data.session.version,
+    guidance: { type: 'guided_plan', requirements: '覆盖用户改动', queries: ['另一个方向'] } });
+  assert.equal(rejected.ok, false);
+  assert.deepEqual((await other.getResearch(sid2)).data.draft.queries, ['小个子通勤连衣裙']);
 });
 
 test('宿主 AI 桥接只能领取待处理任务，并在用户确认前不生成采集计划', async () => {

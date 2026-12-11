@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { detectPageKind, extractFields } from '../../app/collector/extract.ts';
-import { loadPlaywright } from '../../app/collector/driver.ts';
 import { createCollector } from '../../app/collector/run.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -82,14 +83,97 @@ test('每点一次采集生成一条记录；无启用站点也留痕', async ()
 });
 
 test('Playwright 未安装 → 明确降级，不静默失败', async () => {
-  const pw = await loadPlaywright();
-  if (pw) return; // 环境已安装时跳过本断言，避免真启动浏览器
+  const repos = stubRepos([{ site_id: 'taobao', name: '淘宝' }]);
+  repos.RuleRepository.get = async () => ({ ok: true, data: { entry_urls: ['https://s.taobao.com/search?q=test'] } });
   const collector = createCollector({
-    repos: stubRepos([{ site_id: 'taobao', name: '淘宝' }]),
+    loadBrowser: async () => null,
+    repos,
     services: {},
     paths: { root: ROOT },
   });
   const r = await collector.run({});
   assert.equal(r.ok, false);
   assert.equal(r.code, 'PLAYWRIGHT_MISSING');
+});
+
+test('淘宝等待本人完成验证后在原页面采集', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'studio-collector-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const snapshot = path.join(dir, 'taobao.json');
+  await writeFile(snapshot, JSON.stringify({ cookies: [{ expires: -1 }], origins: [] }));
+  const rule = JSON.parse(await readFile(path.join(ROOT, 'app/config/site-rules/taobao.json'), 'utf8'));
+  const repos = stubRepos([{ site_id: 'taobao', name: '淘宝' }]);
+  repos.RuleRepository.get = async () => ({ ok: true, data: rule });
+  repos.AuthStateRepository.pathFor = () => snapshot;
+  repos.AuthStateRepository.exists = async () => true;
+  let verified = false;
+  const messages = [];
+  repos.TaskRepository.patch = async ({ message }) => {
+    if (message) {
+      messages.push(message);
+      verified = true;
+    }
+    return { ok: true };
+  };
+  let navigations = 0;
+  const node = { first: () => node, textContent: async () => '样本', getAttribute: async () => null };
+  const page = {
+    goto: async () => { navigations++; },
+    url: () => rule.entry_urls[0],
+    isClosed: () => false,
+    waitForSelector: async () => {},
+    locator: (selector) => ({ ...node,
+      count: async () => Number(verified),
+      all: async () => selector === '.baxia-dialog' ? [{ isVisible: async () => !verified }] : [],
+    }),
+  };
+  const launchModes = [];
+  const collector = createCollector({ repos, paths: { root: ROOT },
+    loadBrowser: async () => ({ chromium: { launch: async ({ headless }) => {
+      launchModes.push(headless);
+      return { close: async () => {}, newContext: async () => ({ newPage: async () => page }) };
+    } } }),
+    services: { capture: { capture: async () => ({ ok: true, data: { stored: ['sample'], skipped: [] } }) } },
+  });
+  const result = await collector.run({});
+  assert.deepEqual(launchModes, [true, false]);
+  assert.equal(navigations, 1);
+  assert.match(messages[0], /本人完成验证/);
+  assert.equal(result.data.stored, 1);
+});
+
+test('单站超时关闭迟到的浏览器，后续站点继续并独立落库', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'studio-timeout-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(path.join(dir, 'app', 'config'), { recursive: true });
+  await writeFile(path.join(dir, 'app', 'config', 'runtime.json'), JSON.stringify({ site_timeout_ms: 100 }));
+  const snapshot = path.join(dir, 'auth.json');
+  await writeFile(snapshot, JSON.stringify({ cookies: [{ expires: -1 }], origins: [] }));
+  const rule = JSON.parse(await readFile(path.join(ROOT, 'app/config/site-rules/taobao.json'), 'utf8'));
+  const repos = stubRepos([{ site_id: 'slow', name: '慢站' }, { site_id: 'fast', name: '快站' }]);
+  repos.RuleRepository.get = async () => ({ ok: true, data: rule });
+  repos.AuthStateRepository.pathFor = () => snapshot;
+  repos.AuthStateRepository.exists = async () => true;
+  const element = { first: () => element, textContent: async () => '样本', getAttribute: async () => null,
+    count: async () => 1, all: async () => [] };
+  const page = { goto: async () => {}, url: () => rule.entry_urls[0], locator: () => element, waitForSelector: async () => {} };
+  let launchCount = 0;
+  let release;
+  let lateClosed;
+  const closed = new Promise((resolve) => { lateClosed = resolve; });
+  let writes = 0;
+  const collector = createCollector({ repos, paths: { root: dir },
+    loadBrowser: async () => ({ chromium: { launch: async () => {
+      launchCount++;
+      if (launchCount === 2) return new Promise((resolve) => { release = resolve; });
+      return { close: async () => {}, newContext: async () => ({ newPage: async () => page }) };
+    } } }),
+    services: { capture: { capture: async () => { writes++; return { ok: true, data: { stored: ['sample'], skipped: [] } }; } } },
+  });
+  const result = await collector.run({});
+  assert.deepEqual(result.data.results.map(({ status }) => status), ['failed', 'done']);
+  assert.match(result.data.results[0].reason, /时间上限/u);
+  release({ close: async () => lateClosed(), newContext: async () => { throw new Error('迟到浏览器不应采集'); } });
+  await closed;
+  assert.equal(writes, 1);
 });
