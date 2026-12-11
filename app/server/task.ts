@@ -25,6 +25,7 @@ import { createDecisionChecklist } from '../core/service/decision-checklist.ts';
 import { readTaobaoDetail } from '../collector/taobao-detail.ts';
 import { createDecisionSettings } from '../core/service/decision-settings.ts';
 import { createDemandSignalService } from '../core/service/demand-signal.service.ts';
+import { createUsageLedger } from '../core/service/usage-ledger.ts';
 import { queryFastMossViaCodex } from './fastmoss-codex.ts';
 import { createCollector, summarizeRunSites } from '../collector/run.ts';
 import { loadPlaywright, browserUsable } from '../collector/driver.ts';
@@ -42,8 +43,16 @@ const fixedLoginSites = {
 
 export async function createTaskRuntime({ repos, paths, generateSelection = generateCodexSelection,
   generateAudit = (evidence) => generateCodexSelection('', { auditEvidence: evidence, signal: AbortSignal.timeout(32_000) }),
-  direct = createDirectResearch(),
+  direct = null,
   fastMossQuery = queryFastMossViaCodex, decisionPolicy = null, assistantEnv = process.env }) {
+  // 第三方调用账本（KV 方案）：复用 AnalysisRepository 的 analysis:api-usage 键，零新依赖。
+  // 只记录元数据并输出配额「提示」；绝不阻断调用、不自动切源、不自动重试。
+  const usageLedger = createUsageLedger({
+    get: async () => (await repos.AnalysisRepository.get('api-usage')).data,
+    set: (value) => repos.AnalysisRepository.set('api-usage', value),
+  });
+  const observeUsage = (entry) => usageLedger.observe(entry);
+  direct ||= createDirectResearch({ observe: observeUsage });
   const common = {
     snapshots: repos.SnapshotRepository,
     events: repos.EventRepository,
@@ -70,7 +79,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
   const checklists = createDecisionChecklist(repos.AnalysisRepository, repos.SnapshotRepository, repos.RunRepository,
     services.analysis.counterexample, decisionPolicy, decisionSettings.read);
   const host = createAssistantHost(repos.SettingsRepository, paths.root, assistantEnv);
-  const alliance = createTaobaoAlliance();
+  const alliance = createTaobaoAlliance(process.env, fetch, observeUsage);
   const assistantJobs = new Map();
   let activeAssistantJob;
   let activeAssistantController;
@@ -694,6 +703,7 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
     directResearchStatus: direct.status,
     configureDirectResearch: direct.configure,
     testDirectResearchConnection: direct.testConnection,
+    apiUsageSummary: () => usageLedger.summary(),
     directResearchSearch: async (input) => {
       const result = await direct.search(input);
       if (!result.ok || !result.data) return result;
@@ -822,9 +832,10 @@ export async function createTaskRuntime({ repos, paths, generateSelection = gene
           .filter(Boolean).sort().at(-1) || session.updated_at;
         return { sessionId: session.session_id, batchId: run?.batch_id, endedAt,
           title: draft?.requirements_summary || draft?.requirements || draft?.queries?.join('、') || '选品采集',
-          count: (run?.stored || 0) + rows.reduce((total, row) => total + (row.data?.items?.length || 0), 0) };
+          count: (run?.stored || 0) + rows.reduce((total, row) => total + (row.data?.items?.length || row.previous?.items?.length || 0), 0) };
       }));
-      return ok(history.filter(Boolean).sort((a, b) => String(b.endedAt).localeCompare(String(a.endedAt))));
+      return ok(history.filter((entry) => entry && entry.count > 0)
+        .sort((a, b) => String(b.endedAt).localeCompare(String(a.endedAt))));
     },
     guidedStatus: async (id) => {
       const research = await services.analysis.getResearch(id);

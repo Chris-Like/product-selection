@@ -50,6 +50,62 @@ test('目标站补证仅试算，任务状态、撤回及换市场保留版本�
   assert.deepEqual(changed.decision_layer.snapshots.at(-1).evidence_ids, []);
 });
 
+test('首次保存决定即留痕：重复保存不新增，改判定或依据才追加，无决定不建层', async () => {
+  const analysis = memory([]);
+  const service = createDecisionChecklist(analysis, { findByBatch: async () => ok([]) }, { find: async () => ok(null) });
+  const base = { title: '薄桌板免打孔理线夹', platform: 'tiktok_shop', market: 'US' };
+
+  // 无决定值：只存方向与字段，不建 decision_layer，时间线为空。
+  const directionOnly = (await service.save({ ...base, expectedVersion: 0 })).data;
+  assert.equal(directionOnly.decision, null);
+  assert.equal(directionOnly.decision_layer, undefined);
+
+  // 首次保存决定：即便没有既有层，也要建层并落第一条事件。
+  const first = (await service.save({ ...base, id: directionOnly.id, expectedVersion: 1,
+    decision: 'investigate', fields: { decision_reason: '先核对同规格报价' } })).data;
+  assert.equal(first.decision_layer?.decisions?.length, 1);
+  assert.equal(first.decision_layer.decisions[0].value, 'investigate');
+  assert.equal(first.decision_layer.decisions[0].reason, '先核对同规格报价');
+  assert.equal(first.decision_layer.scope_revision, 1);
+
+  // 重复保存同一决定与依据：版本递增，但事件仍 1 条。
+  const repeat = (await service.save({ ...base, id: first.id, expectedVersion: first.version,
+    decision: 'investigate', fields: { decision_reason: '先核对同规格报价' } })).data;
+  assert.equal(repeat.decision_layer.decisions.length, 1);
+
+  // 改判定：追加第二条，不覆盖。
+  const changedDecision = (await service.save({ ...base, id: repeat.id, expectedVersion: repeat.version,
+    decision: 'pause', fields: { decision_reason: '先核对同规格报价' } })).data;
+  assert.equal(changedDecision.decision_layer.decisions.length, 2);
+  assert.equal(changedDecision.decision_layer.decisions[1].value, 'pause');
+  assert.equal(changedDecision.decision_layer.decisions[0].value, 'investigate');
+
+  // 只改依据（理由）：也追加一条。
+  const changedReason = (await service.save({ ...base, id: changedDecision.id, expectedVersion: changedDecision.version,
+    decision: 'pause', fields: { decision_reason: '报价高于目标价，暂缓' } })).data;
+  assert.equal(changedReason.decision_layer.decisions.length, 3);
+  assert.equal(changedReason.decision_layer.decisions[2].reason, '报价高于目标价，暂缓');
+
+  // 从存储重载仍保留完整事件链（追加式持久化）。
+  const reloaded = (await service.list()).data.find((row) => row.id === first.id);
+  assert.equal(reloaded.decision_layer.decisions.length, 3);
+});
+
+test('历史清单已有 decision 但无 decision_layer，再保存时补登首条留痕', async () => {
+  const analysis = memory([]);
+  const service = createDecisionChecklist(analysis, { findByBatch: async () => ok([]) }, { find: async () => ok(null) });
+  // 模拟改动前落下的清单：有 decision，但没有 decision_layer。
+  const legacyId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  await analysis.set(`decision-checklist:${legacyId}`, {
+    id: legacyId, version: 1, title: '旧清单', platform: '', market: '', decision: 'abandon',
+    fields: { decision_reason: '旧理由' }, updated_at: new Date().toISOString(),
+  });
+  const relisted = (await service.save({ id: legacyId, title: '旧清单', platform: '', expectedVersion: 1,
+    decision: 'abandon', fields: { decision_reason: '旧理由' } })).data;
+  assert.equal(relisted.decision_layer?.decisions?.length, 1);
+  assert.equal(relisted.decision_layer.decisions[0].value, 'abandon');
+});
+
 test('正式方向信号按触线、关键缺口、证据层级依次裁决', () => {
   const gates = [{ id: 'margin', verdict: 'pending' }, { id: 'demand', verdict: 'pass' }];
   assert.equal(directionSignal(gates, 'L2'), 'hold');

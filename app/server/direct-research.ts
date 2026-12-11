@@ -10,11 +10,47 @@ const failed = (message, hint = '检查查询条件或到基础配置核对连�
 const numeric = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 const productId = (value) => typeof value === 'string' ? value : Number.isSafeInteger(value) ? String(value) : null;
 
-export function createDirectResearch({ env = process.env, fetcher = fetch } = {}) {
+/**
+ * @param {{env?: Object, fetcher?: Function, observe?: (entry:Object)=>void}} opts
+ * observe 为可选成本账本钩子：只在真正发起外部请求后触发，失败不影响主流程。
+ */
+export function createDirectResearch({ env = process.env, fetcher = fetch, observe = null } = {}) {
   const keys = {
     linkfox: (env.LINKFOX_AGENT_API_KEY || env.LINKFOXAGENT_API_KEY || '').trim(),
     fastmoss: (env.AUTO_PICK_FASTMOSS_API_KEY || '').trim(),
   };
+  /** 记账钩子隔离：同步抛错或异步拒绝都不能影响查询主流程。 */
+  function safeObserve(entry) {
+    if (!observe) return;
+    try { void Promise.resolve(observe(entry)).catch(() => undefined); }
+    catch { /* 钩子本身故障与本工具无关，静默 */ }
+  }
+  /** 包一层 fetcher：仅当请求真的发出才记账（本地校验拒绝不记）。 */
+  async function metered(provider, operation, body) {
+    const ctx = { called: false, httpStatus: null, ms: null };
+    const trackedFetcher = async (url, init) => {
+      ctx.called = true;
+      const started = performance.now();
+      try {
+        const res = await fetcher(url, init);
+        ctx.httpStatus = res.status;
+        return res;
+      } finally {
+        // 成功、失败都记耗时：从真正发起请求开始计时，不把参数校验等本地开销算进去。
+        ctx.ms = performance.now() - started;
+      }
+    };
+    let result;
+    try {
+      result = await body(trackedFetcher);
+    } catch (error) {
+      if (ctx.called) safeObserve({ provider, operation, httpStatus: ctx.httpStatus, ms: ctx.ms,
+        result: { ok: false, message: String(error && error.message ? error.message : error) } });
+      throw error;
+    }
+    if (ctx.called) safeObserve({ provider, operation, httpStatus: ctx.httpStatus, ms: ctx.ms, result });
+    return result;
+  }
   const status = () => ok(Object.fromEntries(Object.keys(configNames).map((provider) => [provider, Boolean(keys[provider])])));
   function configure({ provider, key, clear } = {}) {
     if (!Object.hasOwn(configNames, provider)) return failed('未知的数据源');
@@ -27,7 +63,7 @@ export function createDirectResearch({ env = process.env, fetcher = fetch } = {}
     return status();
   }
 
-  async function search({ platform, market, query, limit } = {}) {
+  async function search({ platform, market, query, limit } = {}, fetcherFn = fetcher) {
     const keyword = typeof query === 'string' ? query.trim() : '';
     if (!Object.hasOwn(providers, platform) || !keyword || keyword.length > 80 || ![10, 20].includes(limit)) {
       return failed('请选择平台并填写有效关键词');
@@ -67,7 +103,7 @@ export function createDirectResearch({ env = process.env, fetcher = fetch } = {}
       caveat = '该搜索接口只返回商品身份信息，价格和销量需到原页或详情核对。';
     }
     try {
-      const response = await fetcher(endpoint, {
+      const response = await fetcherFn(endpoint, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60_000),
         headers: { 'Content-Type': 'application/json', Authorization: isTikTok ? `Bearer ${key}` : key,
           ...(isTikTok ? {} : { 'User-Agent': 'LinkFox-Skill/2.0' }) }, body: JSON.stringify(body),
@@ -93,7 +129,7 @@ export function createDirectResearch({ env = process.env, fetcher = fetch } = {}
       return failed(`${configNames[provider]} 连接失败或超时`, '检查网络后再查，系统未自动重试');
     }
   }
-  async function search1688(keyword) {
+  async function search1688(keyword, fetcherFn = fetcher) {
     if (typeof keyword !== 'string' || keyword.length > 50 || !/\p{Script=Han}/u.test(keyword)) {
       return failed('1688 需要中文商品检索词，最多 50 字');
     }
@@ -101,7 +137,7 @@ export function createDirectResearch({ env = process.env, fetcher = fetch } = {}
     const denied = () => err('LINKFOX_ACCESS_DENIED', 'LinkFox 凭据无效、已过期或没有 1688 商品搜索权限', '在 LinkFox 核对账号和商品搜索权限');
     const quota = () => err('LINKFOX_QUOTA_LIMIT', 'LinkFox 算力不足或查询过于频繁', '在 LinkFox 核对额度或稍后重试');
     try {
-      const response = await fetcher('https://tool-gateway.linkfox.com/dld/productSearch', {
+      const response = await fetcherFn('https://tool-gateway.linkfox.com/dld/productSearch', {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60_000),
         headers: { 'Content-Type': 'application/json', Authorization: keys.linkfox, 'User-Agent': 'LinkFox-Skill/2.0' },
         body: JSON.stringify({ keyWord: keyword, pageIndex: 1, pageSize: 10 }),
@@ -139,10 +175,10 @@ export function createDirectResearch({ env = process.env, fetcher = fetch } = {}
     }
   }
 
-  async function detail1688(offerId) {
+  async function detail1688(offerId, fetcherFn = fetcher) {
     if (!keys.linkfox || !/^[1-9]\d{0,49}$/u.test(offerId || '')) return failed('缺少可查询的 1688 商品编号或连接');
     try {
-      const response = await fetcher('https://tool-gateway.linkfox.com/alibaba1688/productDetail', {
+      const response = await fetcherFn('https://tool-gateway.linkfox.com/alibaba1688/productDetail', {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(25_000),
         headers: { 'Content-Type': 'application/json', Authorization: keys.linkfox, 'User-Agent': 'LinkFox-Skill/2.0' },
         body: JSON.stringify({ offerId }),
@@ -173,10 +209,20 @@ export function createDirectResearch({ env = process.env, fetcher = fetch } = {}
     if (!Object.hasOwn(configNames, provider)) return failed('未知的数据源');
     if (!keys[provider]) return failed(`请先应用 ${configNames[provider]} API Key`);
     const result = provider === 'linkfox'
-      ? await search1688('桌面收纳盒')
-      : await search({ platform: 'tiktok_shop', market: 'US', query: 'desk organizer', limit: 10 });
+      ? await api.search1688('桌面收纳盒')
+      : await api.search({ platform: 'tiktok_shop', market: 'US', query: 'desk organizer', limit: 10 });
     return result.ok ? ok({ count: result.data?.items.length ?? 0 }) : result;
   }
 
-  return { status, configure, search, search1688, detail1688, testConnection };
+  // 成本账本包装：只在真正发出 HTTP 请求后记账；无 observe 时原样返回，零开销。
+  // testConnection 经由 api 调用，保证连接测试也记账，避免闭包时序问题。
+  const api = {
+    status,
+    configure,
+    search: (input) => metered(providers[input?.platform] || 'unknown', 'search', (fn) => search(input, fn)),
+    search1688: (keyword) => metered('linkfox', 'search1688', (fn) => search1688(keyword, fn)),
+    detail1688: (offerId) => metered('linkfox', 'detail1688', (fn) => detail1688(offerId, fn)),
+    testConnection,
+  };
+  return api;
 }

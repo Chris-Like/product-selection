@@ -169,6 +169,7 @@ export function createRouter({ runtime, paths, sessionToken = null, agentToken =
         if (req.method === 'GET') return reply(res, runtime.directResearchStatus());
         if (req.method === 'POST') return reply(res, runtime.configureDirectResearch(body));
       }
+      if (req.method === 'GET' && p === '/api/api-usage') return reply(res, await runtime.apiUsageSummary());
       if (req.method === 'POST' && p === '/api/direct-research/search') return reply(res, await runtime.directResearchSearch(body));
       if (req.method === 'POST' && p === '/api/direct-research/test') return reply(res, await runtime.testDirectResearchConnection(body?.provider));
       if (req.method === 'POST' && p === '/api/retail-web/search') return reply(res, await runtime.retailWebSearch(body));

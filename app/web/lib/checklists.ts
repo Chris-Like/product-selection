@@ -3,6 +3,52 @@ import { confirmRemoval } from './confirm-removal.js';
 
 const names = { tiktok_shop: 'TikTok Shop', amazon: '亚马逊', ozon: 'Ozon', taobao: '淘宝' };
 const decisions = { investigate: '继续查证', sample: '准备买样', pause: '暂缓', abandon: '放弃' };
+// W2 记决定屏：拍板的三选一口径（继续核对/暂缓/放弃）。investigate 复用既有"继续查证"值，
+// 不新增决策枚举、不改后端；sample（准备买样）作为第四种既有值在下拉里保留，不丢历史数据。
+const decisionChoices = [
+  { value: 'investigate', label: '继续核对', tone: 'keep' },
+  { value: 'pause', label: '暂缓', tone: 'pause' },
+  { value: 'abandon', label: '放弃', tone: 'drop' },
+];
+const decisionTone = { keep: '继续核对', pause: '暂缓', drop: '放弃' };
+function formatDecisionTime(iso) {
+  if (!iso) return '时间待核对';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString('zh-CN', { hour12: false });
+}
+/** 三选一判定按钮组：aria-pressed 语义，互斥；由外部回写 into select 值。 */
+function decisionChoiceGroup(current, onPick) {
+  const group = el('div', { class: 'w2-decision-group', role: 'group', 'aria-label': '方向判定' },
+    decisionChoices.map(({ value, label, tone }) => el('button', {
+      type: 'button', class: `w2-choice ${tone}`, 'data-value': value,
+      'aria-pressed': String(current === value), text: label,
+      onclick: () => onPick(value),
+    })));
+  return group;
+}
+/** 决定时间线：只读，来自已持久化的 decision_layer.decisions，追加不覆盖。 */
+function decisionTimeline(record) {
+  const history = record.decision_layer?.decisions || [];
+  const box = el('ol', { class: 'w2-timeline' });
+  if (!history.length) {
+    box.appendChild(el('li', { class: 'w2-tl-empty', text: '还没有决定记录。保存一次判定后这里就会出现第一条；之后改动判定或依据会再追加一条，重复保存不新增。' }));
+    return box;
+  }
+  for (const entry of history) {
+    const value = decisions[entry.value] || entry.value || '未标注';
+    box.appendChild(el('li', { class: 'w2-tl-item' }, [
+      el('div', { class: 'w2-tl-head' }, [
+        el('b', { text: value }),
+        el('time', { text: formatDecisionTime(entry.recorded_at) }),
+      ]),
+      entry.reason ? el('p', { class: 'w2-tl-reason', text: entry.reason }) : null,
+      entry.next_action ? el('p', { class: 'w2-tl-note', text: `下一步：${entry.next_action}` }) : null,
+      entry.stop_condition ? el('p', { class: 'w2-tl-note', text: `放弃条件：${entry.stop_condition}` }) : null,
+    ]));
+  }
+  return box;
+}
 function candidateReviewStatus(fields) {
   const confirmed = ['spec', 'retail_price', 'supplier_quote'].filter((key) => fields?.[key]?.trim()).length;
   return confirmed === 3 ? '三项已核对' : confirmed ? `待补核对（${confirmed}/3）` : '待核对（0/3）';
@@ -515,9 +561,32 @@ export async function renderChecklists(container, request, write, seed = {}) {
       }
       const source = field('补充证据与来源', record.source_note, true);
       source.input.placeholder = '可记录商品原页、供应商报价来源、日期或试样结果';
+      // W2：三选一是主判定入口；原下拉保留为第四种既有值（准备买样）与历史兼容，二者双向同步。
       const decision = pick({ '': '尚未决定', ...decisions }, record.decision || '');
+      const decisionState = { value: record.decision || '' };
+      const setDecision = (value) => {
+        decisionState.value = value;
+        decision.value = value;
+        group.querySelectorAll('.w2-choice').forEach((btn) =>
+          btn.setAttribute('aria-pressed', String(btn.dataset.value === value)));
+        decisionHint.textContent = value && fields.decision_reason.input.value.trim()
+          ? '可以保存这条决定了。保存后就留痕，改动判定或理由会再追加一条、不覆盖旧的；重复保存不新增。'
+          : '选一个判定并写下理由，才能保存这条决定。';
+        dirty = true;
+      };
+      const group = decisionChoiceGroup(record.decision || '', setDecision);
+      decision.addEventListener('change', () => setDecision(decision.value));
+      // W2：决定理由升级为多行文本域（原型屏 6），理由写给自己看。
       const fields = Object.fromEntries(Object.entries({ ...opportunities, ...costs }).map(([key, label]) =>
-        [key, field(label, record.fields?.[key])]));
+        [key, field(label, record.fields?.[key], key === 'decision_reason')]));
+      fields.decision_reason.input.setAttribute('aria-label', '决定理由');
+      fields.decision_reason.input.addEventListener('input', () => {
+        decisionHint.textContent = decisionState.value && fields.decision_reason.input.value.trim()
+          ? '可以保存这条决定了。保存后就留痕，改动判定或理由会再追加一条、不覆盖旧的；重复保存不新增。'
+          : '选一个判定并写下理由，才能保存这条决定。';
+      });
+      const decisionHint = el('p', { class: 'hint', role: 'status',
+        text: '选一个判定并写下理由，才能保存这条决定。' });
       const sceneKeys = ['buyer', 'trigger', 'alternative', 'gap'];
       const sceneStatus = el('p', { class: 'hint', role: 'status' });
       const fillScene = el('button', { type: 'button', text: 'AI 一键补全', onclick: async () => {
@@ -564,6 +633,19 @@ export async function renderChecklists(container, request, write, seed = {}) {
         ? `已关联目标站点报告，可用于核对供给${record.report?.sales_signal ? '和有口径的成交线索' : ''}。细分需求仍待验证。`
         : record.report?.scope === 'reference' ? '关联报告仅供规格或找货参考。目标站点需求待验证。' : '目标站点需求待验证。' });
       const save = el('button', { type: 'button', text: '保存核对清单', onclick: async () => {
+        // W2：走到记决定这一步时，要求三选一判定 + 理由都具备才保存（判据：三选一+理由才能保存）。
+        if (step === 2) {
+          if (!decisionState.value) {
+            decisionHint.textContent = '请先选一个判定：继续核对 / 暂缓 / 放弃。';
+            group.querySelector('.w2-choice')?.focus();
+            return;
+          }
+          if (!fields.decision_reason.input.value.trim()) {
+            decisionHint.textContent = '请写下理由，这一步只记录判断依据，不生成利润数字。';
+            fields.decision_reason.input.focus();
+            return;
+          }
+        }
         busy = true;
         save.disabled = true;
         try {
@@ -669,8 +751,43 @@ export async function renderChecklists(container, request, write, seed = {}) {
             el('div', { class: 'candidate-grid' }, candidates.map(({ card }) => card)),
           ])] : []),
         ]),
-        el('section', { class: 'checklist-step' }, [
+        el('section', { class: 'checklist-step w2-decide-step' }, [
           headings[2],
+          el('p', { class: 'hint', text: '这一步只是记录，不隐藏任何数据，也不生成综合分或利润数字。理由写给自己看；保存后就留痕，改动判定或理由会再追加一条、不覆盖旧的。' }),
+          // 待核对清单：从候选缺口带出（现有候选已支持带入），只列待补项，不删数据、不填 0。
+          (() => {
+            const pending = candidates.filter(({ value }) => {
+              const f = value().fields || {};
+              return !f.spec?.trim() || !f.retail_price?.trim() || !f.supplier_quote?.trim();
+            });
+            const list = el('ul', { class: 'w2-checklist' });
+            if (!candidates.length) {
+              list.appendChild(el('li', { class: 'w2-checklist-empty', text: '本方向还没有带入候选。可在「核对证据」步骤从商品明细加入候选。' }));
+            } else if (!pending.length) {
+              list.appendChild(el('li', { class: 'w2-checklist-done', text: `✓ 已带入 ${candidates.length} 个候选，规格/零售价/报价三项均已核对。` }));
+            } else {
+              for (const item of pending) {
+                const f = item.value().fields || {};
+                const gaps = [!f.spec?.trim() && '规格', !f.retail_price?.trim() && '零售价', !f.supplier_quote?.trim() && '报价'].filter(Boolean);
+                list.appendChild(el('li', { text: `${item.value().title || '未取得标题'} · 待核对：${gaps.join(' / ')}` }));
+              }
+            }
+            return el('section', { class: 'w2-card' }, [
+              el('h3', { text: '待核对清单' }),
+              el('p', { class: 'hint', text: '从上一屏的缺口带出。核对进度跟随这条决定一起保存。' }),
+              list,
+            ]);
+          })(),
+          el('section', { class: 'w2-card' }, [
+            el('h3', { text: '基于以上证据，这一步怎么定？' }),
+            decisionHint,
+            group,
+            el('label', { class: 'w2-reason-label' }, ['决定理由', fields.decision_reason.input]),
+            el('div', { class: 'w2-subtle' }, [
+              el('span', { class: 'hint', text: '“准备买样”等其它既有判定仍可在下方选择：' }),
+              decision,
+            ]),
+          ]),
           decisionPanel(record, async (payload) => {
             if (busy) return;
             if (dirty) {
@@ -695,7 +812,7 @@ export async function renderChecklists(container, request, write, seed = {}) {
           el('p', { class: 'hint', text: `现有依据：${evidenceLabel}` }),
           falsifications,
           el('div', { class: 'professional-plan-form' }, [
-            el('label', {}, ['我的决定', decision]), fields.next_action.label, fields.stop_condition.label, fields.decision_reason.label,
+            fields.next_action.label, fields.stop_condition.label,
           ]),
           stopDrafts,
           !record.fields?.next_action ? el('button', { type: 'button', class: 'ghost', text: '填入下一步核对建议', onclick: () => {
@@ -703,8 +820,17 @@ export async function renderChecklists(container, request, write, seed = {}) {
             dirty = true;
             fields.next_action.input.focus();
           } }) : null,
-          el('details', {}, [el('summary', { text: '补充试单预算与成本（可选）' }),
+          el('details', {}, [el('summary', { text: '补充试单记录（可选，不测算利润）' }),
             el('div', { class: 'professional-plan-form' }, Object.keys(costs).filter((key) => key !== 'decision_reason').map((key) => fields[key].label))]),
+          el('section', { class: 'w2-card' }, [
+            el('h3', { text: '本方向的决定记录' }),
+            el('p', { class: 'hint', text: '只读时间线，记录你保存的判定：第一次保存就留一条，之后改动判定或依据时追加一条、不覆盖旧的，重复保存不新增。' }),
+            decisionTimeline(record),
+          ]),
+          el('section', { class: 'w2-honesty' }, [
+            el('b', { text: '一个诚实提醒' }),
+            el('p', { class: 'hint', text: '没有可核对的供应商报价和到手成本时，这一步不出现利润数字。先补上报价与费用，测算留给后面。' }),
+          ]),
         ]),
       ];
       const nav = stageNames.map((name, index) => el('button', { type: 'button', class: 'ghost', text: `${index + 1}. ${name}`, onclick: () => showStep(index) }));
@@ -762,6 +888,10 @@ export async function renderChecklists(container, request, write, seed = {}) {
       showStep(step, false);
       renderComparison();
       audit.update();
+      // W2：已有判定+理由时给出可保存提示，不覆盖用户即将输入的动作。
+      if (decisionState.value && fields.decision_reason.input.value.trim()) {
+        decisionHint.textContent = '可以保存这条决定了。保存后就留痕，改动判定或理由会再追加一条、不覆盖旧的；重复保存不新增。';
+      }
     }
     showList();
     status.textContent = '';

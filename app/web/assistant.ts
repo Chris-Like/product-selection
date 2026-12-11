@@ -288,12 +288,47 @@ function codexFallback(session) {
   return block;
 }
 
+const CAPTURE_STATE_LABEL = {
+  done: '完成', pending: '排队中', running: '采集中', disabled: '已跳过',
+  rule_missing: '规则未回填', auth_required: '未登录', auth_expired: '登录已过期',
+  captcha_blocked: '已暂停（验证）', failed: '未成功', not_started: '未开始', stopped: '已停止',
+};
+function captureWords(run) {
+  const details = run?.units || run?.sites || [];
+  const plans = run?.plan_units || [];
+  const rows = plans.length
+    ? plans.map((plan) => ({ ...plan, ...(details.find((item) => item.query_id === plan.query_id || item.keyword === plan.keyword) || {}) }))
+    : details;
+  return rows.map((row, index) => {
+    const status = row.status || 'pending';
+    const missing = ['failed', 'rule_missing', 'auth_required', 'auth_expired', 'captcha_blocked', 'disabled'].includes(status)
+      || (status === 'done' && !row.stored);
+    const reason = missing ? row.reason || CAPTURE_STATE_LABEL[status] || '页面未返回可用样本' : '';
+    return {
+      label: row.keyword || row.name || `第 ${index + 1} 个词`,
+      place: [row.site_id, row.page != null ? `第 ${row.page} 页` : ''].filter(Boolean).join(' · '),
+      status, stored: row.stored || 0, missing, reason,
+      text: missing ? `未采到：${reason}` : status === 'done' ? `完成 · ${row.stored || 0} 条` : CAPTURE_STATE_LABEL[status] || status,
+    };
+  });
+}
+function captureWordRows(run) {
+  return captureWords(run).map((word) => el('div', { class: `a4-word ${word.missing ? 'missing' : ''}` }, [
+    el('span', { class: 'a4-word-name', text: word.label }),
+    word.place ? el('span', { class: 'a4-word-place', text: word.place }) : null,
+    el('span', { class: 'a4-word-status', text: word.text }),
+  ]));
+}
 function captureProgress(run, queryCount) {
-  const completed = (run?.sites || []).filter((item) => !['pending', 'running'].includes(item.status)).length;
-  const total = run?.plan_units?.length || queryCount;
-  return run?.state === 'running'
-    ? `正在采集，已处理 ${completed} / ${total} 个搜索词，已记录 ${run.stored || 0} 条。`
-    : '正在准备采集…';
+  if (!run) return '正在准备采集…';
+  const words = captureWords(run);
+  const processed = words.filter((word) => !['pending', 'running'].includes(word.status)).length;
+  const total = words.length || run?.plan_units?.length || queryCount;
+  const headline = run.state === 'running'
+    ? `正在采集，已处理 ${processed} / ${total} 个搜索词，已记录 ${run.stored || 0} 条。`
+    : `本轮已处理 ${processed} / ${total} 个搜索词，已记录 ${run.stored || 0} 条。`;
+  const missing = words.filter((word) => word.missing);
+  return missing.length ? `${headline}${missing.map((word) => `${word.label}未采到：${word.reason}`).join('；')}` : headline;
 }
 
 function watchCapture(onUpdate, url = endpoint) {
@@ -345,7 +380,8 @@ function renderResult({ session, draft, run, facts, capture_error }) {
   roundSetup = undefined;
   renderRoundOverview();
   if (run?.ended_at && !run.deleted_at) void loadAssistantHistory();
-  showStage(5, '采集结果');
+  showStage(run?.state === 'running' && !run.ended_at ? 4 : 5,
+    run?.state === 'running' && !run.ended_at ? '正在采集' : '看结果摘要');
   clearNode(panel);
   panel.append(el('p', { text: draft.requirements }));
   if (run?.deleted_at) {
@@ -368,7 +404,10 @@ function renderResult({ session, draft, run, facts, capture_error }) {
   }
   if (run.state === 'running' && !run.ended_at) {
     const progress = el('p', { class: 'guide-outcome', dataset: { state: 'running' }, role: 'status', text: captureProgress(run, draft.queries.length) });
-    panel.append(progress, captureStopControl(session.session_id));
+    const words = el('div', { class: 'a4-words' }, captureWordRows(run));
+    panel.append(progress, words,
+      el('p', { class: 'a4-guardrail', text: '只采公开字段；本人登录态由你在浏览器窗口完成，不绕验证码、不绕风控；可随时停止，已采数据保留。' }),
+      captureStopControl(session.session_id));
     const stop = watchCapture((payload) => {
       if (payload.run?.ended_at) {
         stop();
@@ -378,24 +417,31 @@ function renderResult({ session, draft, run, facts, capture_error }) {
         renderRoundOverview();
         const text = captureProgress(payload.run, draft.queries.length);
         if (progress.textContent !== text) progress.textContent = text;
+        words.replaceChildren(...captureWordRows(payload.run));
       }
     });
     return;
   }
   const status = { done: '采集完成', partial: '采集部分完成', stopped: '采集已停止',
     not_started: '采集未开始' }[run.state] || '请查看本轮状态';
-  panel.append(el('div', { class: 'guide-outcome', dataset: { state: run.state }, role: 'status' }, [
-    el('strong', { text: run.state === 'partial' && !run.stored ? '本轮未采到商品' : status }),
-    el('span', { text: `本轮共采集 ${run.stored || 0} 条商品观察。` }),
+  const missingWords = captureWords(run).filter((word) => word.missing);
+  const budgetText = facts?.budget && facts.raw_observation_count
+    ? `按页面展示价统计，${facts.budget.max_price} 元及以内 ${facts.budget.at_or_below} 条，超预算 ${facts.budget.above} 条，缺可比价格 ${facts.budget.unavailable} 条。`
+    : '预算统计需要可核对价格；缺价样本只记缺口，不填 0。';
+  const params = new URLSearchParams({ batch: run.batch_id || 'latest', assistant: sessionId || '' });
+  panel.append(el('section', { class: 'a5-summary' }, [
+    el('div', { class: 'a5-summary-head' }, [
+      el('span', { class: 'a5-state', dataset: { state: run.state }, text: run.state === 'partial' && !run.stored ? '本轮未采到商品' : status }),
+      el('strong', { text: `${run.stored || 0} 条样本` }),
+      missingWords.length ? el('span', { class: 'a5-missing', text: `${missingWords.length} 个词未采到` }) : null,
+    ]),
+    el('p', { class: 'a5-budget', text: budgetText }),
+    run.batch_id && run.ended_at ? el('a', { class: 'a5-primary', href: `/?${params}#results`, text: '进入核对判断 →' }) : null,
   ]));
   if (run.state === 'done' && !run.stored) {
     panel.append(el('p', { class: 'hint', text: '这轮搜索没有返回商品，可以换一组搜索词再试。' }));
   } else if (run.state !== 'done' && (capture_error?.message || run.message)) {
     panel.append(el('p', { class: 'hint', text: capture_error?.message || run.message }));
-  }
-  if (facts?.budget && facts.raw_observation_count) {
-    const budget = facts.budget;
-    panel.append(el('p', { text: `按页面展示价统计，${budget.max_price} 元及以内 ${budget.at_or_below} 条，超预算 ${budget.above} 条，缺可比价格 ${budget.unavailable} 条。` }));
   }
   if (facts?.selection_exclusions?.length) {
     panel.append(el('p', { class: 'hint',
@@ -403,27 +449,30 @@ function renderResult({ session, draft, run, facts, capture_error }) {
   }
   const supply = facts && renderSupplyFacts(facts);
   if (supply) panel.append(supply);
-  for (const item of run.sites || []) {
-    if (item.status !== 'done' && item.reason) {
-      panel.append(el('p', { class: 'hint', text: `${item.keyword || item.name}：${item.reason}` }));
-    }
+  const wordRows = captureWordRows(run);
+  if (wordRows.length) {
+    panel.append(el('section', { class: 'a4-words' }, [
+      el('div', { class: 'a4-words-title', text: '逐词采集状态' }),
+      ...wordRows,
+      el('p', { class: 'hint', text: '未采到的词保留原始状态和原因，不静默跳过；可在核对页查看已采样本或换词重采。' }),
+    ]));
   }
-  if (run.batch_id && run.ended_at) {
-    const params = new URLSearchParams({ batch: run.batch_id, assistant: sessionId });
-    panel.append(el('a', { href: `/?${params}#results`, text: '查看本轮结果' }));
-    if (run.stored > 0) {
-      const preview = el('ul', { class: 'list', 'aria-label': '本轮商品预览' });
-      const batch = new URLSearchParams({ batchId: run.batch_id });
-      panel.append(preview);
-      void request(`/api/results?${batch}`).then(({ rows = [], activeBatchId }) => {
-        if (!preview.isConnected || activeBatchId !== run.batch_id) return;
-        preview.replaceChildren(...rows.filter(({ snapshot }) => snapshot.record_status === 'stored').slice(0, 6)
-          .map(({ snapshot }) => el('li', { class: 'row' }, [productThumbnail(snapshot),
-            el('strong', { class: 'grow', text: snapshot.title || '商品标题未获取' }),
-            /^https:\/\//iu.test(snapshot.source_url || '') ? el('a', { href: snapshot.source_url, target: '_blank',
-              rel: 'noopener noreferrer', text: '打开商品原页' }) : null])));
-      }).catch(() => preview.remove());
-    }
+  if (run.batch_id && run.ended_at && run.stored > 0) {
+    const preview = el('ul', { class: 'list', 'aria-label': '本轮商品预览' });
+    panel.append(el('section', { class: 'a5-preview' }, [
+      el('h3', { text: '先扫一眼本轮样本' }),
+      el('p', { class: 'hint', text: '只列前 6 条，完整核对请进入工作台；展示价不是报价或到手成本。' }),
+      preview,
+    ]));
+    const batch = new URLSearchParams({ batchId: run.batch_id });
+    void request(`/api/results?${batch}`).then(({ rows = [], activeBatchId }) => {
+      if (!preview.isConnected || activeBatchId !== run.batch_id) return;
+      preview.replaceChildren(...rows.filter(({ snapshot }) => snapshot.record_status === 'stored').slice(0, 6)
+        .map(({ snapshot }) => el('li', { class: 'row' }, [productThumbnail(snapshot),
+          el('strong', { class: 'grow', text: snapshot.title || '商品标题未获取' }),
+          /^https:\/\//iu.test(snapshot.source_url || '') ? el('a', { href: snapshot.source_url, target: '_blank',
+            rel: 'noopener noreferrer', text: '打开商品原页' }) : null])));
+    }).catch(() => preview.remove());
   }
   // Focus Flow：结果卡内直接给「再找一个商品」主按钮，常用操作 2 次点击内可达。
   // 复用底部折叠的需求卡（nextToggle + renderIntake），不新增 tab / 弹窗 / 后端调用。
@@ -474,12 +523,76 @@ async function capture(version, queryCount, notice) {
   }
 }
 
+function renderQuestion(payload, session) {
+  const question = payload.question;
+  const current = Math.min(3, Math.max(1, Number(question.turn ?? 0) + 1));
+  const progress = el('div', { class: 'a2-progress' }, [
+    el('span', {}, ['第 ', el('b', { text: String(current) }), ' / 3 问']),
+    el('span', { class: 'a2-progress-track' }, [el('i', { style: `width:${current * 33.33}%` })]),
+    el('span', { class: 'a2-dots', 'aria-hidden': 'true' },
+      Array.from({ length: 3 }, (_, index) => el('i', { class: index + 1 < current ? 'done' : index + 1 === current ? 'on' : '' }))),
+  ]);
+  const title = el('h2', { class: 'a2-title', text: question.question });
+  const why = el('p', { class: 'a2-why' }, [el('b', { text: '为什么问：' }), question.why_now || '这一步用于确定下一轮检索与观察口径。']);
+  const answers = Array.isArray(question.suggested_answers)
+    ? question.suggested_answers.map((item) => String(item).trim()).filter(Boolean).slice(0, 5) : [];
+  const answer = el('textarea', { class: 'a2-answer', rows: 2, maxlength: 500,
+    placeholder: answers.length ? '点一个选项，或直接写你的回答。' : '写下你的回答，或跳过。' });
+  const feedback = el('span', { class: 'hint', role: 'status' });
+  const copy = el('button', { type: 'button', class: 'ghost', text: '复制回答', disabled: true });
+  const options = answers.map((text) => el('button', { type: 'button', class: 'a2-option', 'aria-pressed': 'false',
+    onclick: (event) => {
+      if (/我自己|自行|自定义/u.test(text)) {
+        answer.value = '';
+        answer.focus();
+      } else {
+        answer.value = text;
+      }
+      for (const button of optionButtons) button.setAttribute('aria-pressed', String(button === event.currentTarget));
+      copy.disabled = !answer.value.trim();
+      feedback.textContent = '';
+    } }, [el('span', { class: 'a2-radio', 'aria-hidden': 'true' }), el('span', { class: 'a2-option-text', text })]));
+  const optionButtons = options;
+  answer.addEventListener('input', () => {
+    copy.disabled = !answer.value.trim();
+    for (const button of optionButtons) button.setAttribute('aria-pressed', String(button.querySelector('.a2-option-text')?.textContent === answer.value));
+  });
+  copy.addEventListener('click', async () => {
+    const text = answer.value.trim();
+    if (!text) return;
+    const full = `本轮问题：${question.question}\n我的回答：${text}`;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('剪贴板不可用');
+      await navigator.clipboard.writeText(full);
+      feedback.textContent = '已复制。请粘贴到当前对话发送，网页不会替你提交。';
+    } catch {
+      answer.focus();
+      answer.select();
+      feedback.textContent = '自动复制不可用，回答已选中，请手动复制。';
+    }
+  });
+  const skip = action('跳过，先看草案', async () => render(await request(endpoint, { action: 'skip', expectedVersion: session.version })));
+  skip.classList.add('a2-skip');
+  const body = [title, why];
+  if (options.length) body.push(el('div', { class: 'a2-options', role: 'group', 'aria-label': '参考回答' }, options));
+  body.push(el('label', { class: 'a2-answer-label', text: '我的回答' }), answer,
+    el('div', { class: 'inline-actions' }, [copy, feedback]),
+    el('p', { class: 'hint', text: '选项只帮你措辞。回答请在对话里发送；最多 3 问，跳过不会卡住流程。' }));
+  return el('div', { class: 'a2-card' }, [progress,
+    el('div', { class: 'a2-body' }, body),
+    el('div', { class: 'a2-skip-box' }, [
+      el('span', { class: 'hint', text: '跳过不会卡住流程，缺的部分会进「待核对」，之后再补。' }), skip,
+    ]),
+    el('p', { class: 'hint', text: '回答只作判断口径和采集参数，不会隐藏任何已采数据。' }),
+  ]);
+}
+
 function render(payload, { showRequirements = false, editedQueries } = {}) {
   const { session, draft } = payload;
   clearNode(panel);
   roundDraft = roundRun = roundSetup = undefined;
   renderRoundOverview();
-  const selectedPlatforms = draft?.guided_platforms || [];
+  const selectedPlatforms = (draft?.guided_platforms || []).filter((item) => item && item.platform);
   const includeTaobao = !selectedPlatforms.length || selectedPlatforms.some(({ platform }) => platform === 'taobao');
   const sources = getPlatformView(draft, payload.platformResults);
   if (session.state === 'plan_confirmed') { renderResult(payload); return; }
@@ -488,9 +601,8 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
     return;
   }
   if (session.state === 'questioning' && payload.question) {
-    showStage(2, '本轮访谈');
-    panel.append(el('p', { text: payload.question.question }), el('p', { class: 'hint', text: payload.question.why_now }),
-      action('跳过，先看草案', async () => render(await request(endpoint, { action: 'skip', expectedVersion: session.version }))));
+    showStage(2, '定口径');
+    panel.append(renderQuestion(payload, session));
     return;
   }
   if (!['requirements_ready', 'plan_draft'].includes(session.state)) {
@@ -529,7 +641,7 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
   const needsPreview = showRequirements || session.state === 'requirements_ready';
   const needsDetail = draft.recommendation_status === 'needs_detail' || !draft.recommendations?.length;
   showStage(needsPreview ? 1 : needsDetail ? 3 : 4,
-    needsPreview ? '修改需求' : needsDetail ? '补充具体商品或用途' : '选品建议');
+    needsPreview ? '修改需求' : needsDetail ? '补充具体商品或用途' : '看方向与计划');
   if (needsPreview) {
     const requirements = el('textarea', { id: 'guided-requirements', rows: 4, maxlength: 500 });
     requirements.value = draft.requirements;
@@ -612,22 +724,36 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
     check.checked = Object.hasOwn(savedSelection, item.name);
     query.value = check.checked ? savedSelection[item.name] : item.name;
     const editor = el('div', { class: 'guide-query-editor' }, [el('label', { for: query.id, text: `${item.name}的搜索词` }), query]);
-    const row = el('li', {}, [el('label', { for: id, class: 'guide-product-choice' }, [check, el('strong', { text: item.name })]),
-      el('p', { text: item.reason }), el('p', { class: 'hint', text: `采集后核对：${item.check}` })]);
+    const row = el('li', { class: 'a3-direction' }, [
+      el('div', { class: 'a3-direction-head' }, [
+        el('label', { for: id, class: 'guide-product-choice' }, [check, el('strong', { text: item.name })]),
+      ]),
+      el('p', { class: 'a3-direction-why', text: item.reason }),
+      el('p', { class: 'a3-direction-check', text: `采集后核对：${item.check}` }),
+    ]);
     return { item, check, query, editor, row };
   });
   const selectionStatus = el('p', { class: 'hint', role: 'status' });
   const all = el('button', { type: 'button', class: 'ghost', text: '全选' });
   const none = el('button', { type: 'button', class: 'ghost', text: '清空选择' });
+  if (draft.signal_watch || draft.falsifier) {
+    panel.append(el('section', { class: 'a3-lens' }, [
+      el('div', { class: 'a3-lens-title', text: '本轮关注点 · 只作判断口径，不隐藏样本' }),
+      draft.signal_watch ? el('p', { text: `这轮重点看：${draft.signal_watch}` }) : null,
+      draft.falsifier ? el('p', { class: 'a3-lens-falsifier', text: `同时核对的反例：${draft.falsifier}` }) : null,
+    ]));
+  }
   if (choices.length) {
-    panel.append(el('h3', { text: '推荐优先看的商品' }), el('div', { class: 'inline-actions' }, [all, none]),
-      el('ol', { class: 'guide-recommendations' }, choices.map(({ row }) => row)));
+    panel.append(el('section', { class: 'a3-directions' }, [
+      el('h3', { text: '推荐优先看的方向' }),
+      el('p', { class: 'hint', text: '勾选要看的方向，搜索词可以直接改。确认后才会开始采集，这一步不动数据。' }),
+      el('div', { class: 'inline-actions' }, [all, none]),
+      el('ol', { class: 'guide-recommendations' }, choices.map(({ row }) => row)),
+    ]));
   } else {
     panel.append(el('h3', { text: '先缩小查找范围' }),
       el('p', { class: 'hint', text: '请从编辑搜索词开始，补一个具体商品名或使用场景。' }));
   }
-  if (draft.signal_watch) panel.append(el('p', { text: `这轮重点看：${draft.signal_watch}` }));
-  if (draft.falsifier) panel.append(el('p', { class: 'hint', text: `同时核对：${draft.falsifier}` }));
   const queriesPanel = el('details', { class: 'guide-search-settings' }, [
     el('summary', { text: '查看或编辑采集搜索词' }),
     el('p', { class: 'hint', text: includeTaobao
@@ -636,6 +762,24 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
     ...(choices.length ? choices.map(({ editor }) => editor) : [el('label', { for: 'guided-queries', text: '搜索词（每行一个，可修改）' }), input]),
   ]);
   panel.append(queriesPanel);
+  const planCount = el('strong', { text: '0' });
+  const planPlatforms = el('strong', { text: selectedPlatforms.length
+    ? selectedPlatforms.map(({ platform, market }) => `${platforms[platform]?.name || platform}（${market}）`).join('、') : '淘宝' });
+  const planNote = el('span', { class: 'hint', text: includeTaobao
+    ? '每个词采一页；只采公开字段，条数由页面实际返回决定。'
+    : '其他平台默认用第一个词，可在平台卡片分别调整。' });
+  const planStrip = el('section', { class: 'a3-plan' }, [
+    el('div', { class: 'a3-plan-item' }, [el('span', { class: 'a3-plan-key', text: '搜索词' }), planCount,
+      el('span', { class: 'hint', text: '个已勾选的词' })]),
+    el('div', { class: 'a3-plan-item' }, [el('span', { class: 'a3-plan-key', text: '平台' }), planPlatforms]),
+    el('div', { class: 'a3-plan-item' }, [el('span', { class: 'a3-plan-key', text: '预计' }), planNote]),
+  ]);
+  panel.append(planStrip);
+  const planTerms = () => choices.length
+    ? choices.filter(({ check, query }) => check.checked && query.value.trim()).map(({ query }) => query.value.trim())
+    : input.value.split(/\r?\n/).map((term) => term.trim()).filter(Boolean);
+  const updatePlanStrip = () => { planCount.textContent = String(planTerms().length); };
+  input.addEventListener('input', updatePlanStrip);
   if (hasControl) panel.append(el('label', { class: 'hint' }, ['淘宝对照词（可修改，留空跳过）', control]),
     el('p', { class: 'hint', text: draft.control_query ? '对照词会额外采一页，便于比较两组搜索样本。' : '可以手填一个更宽泛的品类词。本轮也可以直接按主词探索。' }));
   if (editedQueries !== undefined || !choices.length) queriesPanel.open = true;
@@ -649,6 +793,7 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
     const selected = choices.filter(({ check }) => check.checked);
     selectionStatus.textContent = `已选 ${selected.length} / ${choices.length} 个，采集只执行已选商品。`;
     for (const { check, editor } of choices) editor.hidden = !check.checked;
+    updatePlanStrip();
     start.disabled = !selected.length;
     all.disabled = selected.length === choices.length;
     none.disabled = !selected.length;
@@ -765,8 +910,15 @@ function render(payload, { showRequirements = false, editedQueries } = {}) {
     ? `本轮平台：${selectedPlatforms.map(({ platform, market }) => `${platforms[platform]?.name || platform}（${market}）`).join('、')}`
     : '待采集。确认搜索词后，点击「开始采集」。' }),
     source1688 ? el('label', {}, ['1688 查询方式 ', source1688]) : null,
+    el('p', { class: 'a4-guardrail', text: '采集只取页面公开字段；登录由你本人在浏览器窗口完成，不绕验证码、不绕风控；控制频率，可随时停止，已采数据保留。' }),
     el('div', { class: 'inline-actions guide-capture-actions' }, [back, start, changePlatforms, refresh, choices.length ? selectionStatus : null]), notice);
 }
+
+const intakeExamples = [
+  { title: '给特定人群解决小麻烦', text: '想找适合租房党、不打孔就能装的桌下理线小物，规格清楚、轻小好运输。' },
+  { title: '低竞争的具体商品', text: '想看看带刻度的硅胶理线贴，规格清楚、评价稳定的。' },
+  { title: '只想看看有没有人吐槽', text: '搜搜桌下理线有没有人抱怨掉胶、不好贴；只看公开吐槽，不下结论。' },
+];
 
 function renderIntake(target, initialRequirements, initialPlatforms) {
   const status = el('p', { class: 'hint assistant-intake-status', role: 'status' });
@@ -781,22 +933,47 @@ function renderIntake(target, initialRequirements, initialPlatforms) {
   if (initialRequirements != null) stored = { requirements: initialRequirements, platformSelection: initialPlatforms || stored?.platformSelection };
   goal.value = stored?.requirements || '';
   status.textContent = stored?.message || '';
+  let purposeValue = stored?.purpose || '';
   const save = (draft) => {
-    stored = { platformSelection: picker.value(), ...draft };
+    stored = { platformSelection: picker.value(), purpose: purposeValue, ...draft };
     localStorage.setItem(key, JSON.stringify(stored));
   };
   const picker = platformPicker(Array.isArray(stored?.platformSelection) ? stored.platformSelection : [], (platformSelection) => {
     save({ requirements: goal.value, platformSelection });
   }, request);
+  picker.element.classList.add('a1-platform-picker');
   goal.addEventListener('input', () => {
     save({ requirements: goal.value });
     status.textContent = '';
   });
   const selectionSettings = el('section');
   const readSelectionOverrides = selectionOverrides(selectionSettings, request, request);
-  const purpose = el('select', { 'aria-label': '选品目的' }, [
-    el('option', { value: '', text: '自动识别' }), el('option', { value: 'buy', text: '购买自用' }),
-    el('option', { value: 'sell', text: '找销售机会' }), el('option', { value: 'source', text: '找货源' }),
+  const purposeOptions = [
+    { value: '', label: '自动识别' }, { value: 'buy', label: '购买自用' },
+    { value: 'sell', label: '找销售机会' }, { value: 'source', label: '找货源' },
+  ];
+  const purposeButtons = purposeOptions.map(({ value, label }) => el('button', {
+    type: 'button', class: 'a1-chip', 'aria-pressed': String(value === purposeValue),
+    text: label,
+    onclick: (event) => {
+      purposeValue = value;
+      for (const button of purposeButtons) button.setAttribute('aria-pressed', String(button === event.currentTarget));
+      save({ requirements: goal.value });
+    },
+  }));
+  const purposeGroup = el('fieldset', { class: 'a1-chipfield' }, [
+    el('legend', { text: '这次想干嘛（可跳过）' }),
+    el('div', { class: 'a1-chiprow', role: 'group', 'aria-label': '选品目的（可选）' }, purposeButtons),
+  ]);
+  const examples = el('section', { class: 'a1-examples', 'aria-label': '选品需求示例' }, [
+    el('h3', { text: '不知道怎么写？点一个改改' }),
+    ...intakeExamples.map(({ title, text }) => el('button', { type: 'button', class: 'a1-example', onclick: () => {
+      goal.value = text;
+      save({ requirements: text });
+      status.textContent = '已填入示例，可以直接改。';
+      goal.focus();
+      goal.setSelectionRange(text.length, text.length);
+    } }, [el('b', { text: title }), el('span', { text })])),
   ]);
   let generation;
   const cancel = action('取消生成', async () => {
@@ -853,7 +1030,7 @@ function renderIntake(target, initialRequirements, initialPlatforms) {
     try {
       if (!stored?.id) save({ id: crypto.randomUUID(), requirements });
       let job = stored.started ? null : await request('/api/assistant-guide', {
-        jobId: stored.id, requirements, purpose: purpose.value, platformSelection, selectionOverrides: await readSelectionOverrides(),
+        jobId: stored.id, requirements, purpose: purposeValue, platformSelection, selectionOverrides: await readSelectionOverrides(),
       }, signal);
       if (job && !job.id) throw new Error('请重启选品台服务，加载最新的任务恢复接口。');
       if (job) {
@@ -921,7 +1098,7 @@ function renderIntake(target, initialRequirements, initialPlatforms) {
     controls.append(el('a', { href: `/assistant.html?session=${encodeURIComponent(stored.resultSession)}`, text: '查看上次生成的建议' }));
   }
   target.append(progressBox, el('label', { for: 'assistant-intake', text: target === panel ? '这次的选品需求' : '下一个商品的需求' }),
-    goal, picker.element, el('label', {}, ['选品目的（可选）', purpose]), selectionSettings, controls, status,
+    goal, examples, picker.element, purposeGroup, selectionSettings, controls, status,
     el('p', { class: 'hint' }, [el('a', { href: '/#retail-research', text: '已有搜索词？直接查国内商品' })]));
   if (stored?.id && picker.value().length) next.click();
   return goal;

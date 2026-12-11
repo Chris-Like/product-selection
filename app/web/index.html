@@ -53,6 +53,14 @@
       </div>
     </div>
     <section id="panel-config" class="panel" aria-labelledby="tab-config" hidden>
+      <nav id="config-nav" class="config-nav" role="group" aria-label="配置分组">
+        <button type="button" class="config-nav-item active" data-config-goto="config-common" aria-current="true">常用</button>
+        <button type="button" class="config-nav-item" data-config-goto="config-source">数据源</button>
+        <button type="button" class="config-nav-item" data-config-goto="config-advanced">高级与危险</button>
+      </nav>
+
+      <!-- 组 1：常用 -->
+      <section id="config-common" class="config-group" data-config-group aria-label="常用配置">
       <div id="config" class="card">
         <h2>国内平台登录</h2>
         <p class="hint">状态来自本机登录记录和平台最近一次明确返回。已保存的登录态仍可能被平台撤销。</p>
@@ -62,37 +70,6 @@
           <span class="footnote">登录态只存本机 playwright/.auth/，不入库、不上传；登录过期时工作台会提示回到这里重新授权。</span>
         </div>
       </div>
-
-      <section id="connections" class="card">
-        <h2>第三方连接</h2>
-        <p class="hint">各数据源使用自己的连接，查询可能消耗服务商额度。</p>
-        <h3>LinkFox</h3>
-        <p id="linkfox-connection" role="status"></p>
-        <p class="hint">1688、亚马逊和 Ozon 的站内直查需要本机服务获得 LinkFox 凭据。Codex 的登录状态和 1688 网页登录状态分别属于各自的服务。<a href="https://wiki.linkfox.com/integrations/codex" target="_blank" rel="noopener noreferrer">LinkFox 接入说明</a></p>
-        <form id="linkfox-key-form" class="inline-actions">
-          <label for="linkfox-api-key">LinkFox API Key</label>
-          <input id="linkfox-api-key" name="apiKey" type="password" maxlength="1024" autocomplete="off" spellcheck="false" required>
-          <button type="submit">应用 API Key</button>
-          <button id="check-linkfox-connection" class="ghost" type="button">检查 LinkFox 连接</button>
-          <button id="test-linkfox-api" class="ghost" type="button">测试 1688 查询</button>
-        </form>
-        <p class="footnote">在此应用的 Key 仅在本次服务运行期间有效。需要重启后继续使用时，可设置环境变量 LINKFOX_AGENT_API_KEY。</p>
-        <h3>FastMoss</h3>
-        <p class="hint">查 TikTok Shop 的热销商品和趋势。</p>
-        <p id="fastmoss-connection" role="status"></p>
-        <form id="fastmoss-key-form" class="inline-actions">
-          <label for="fastmoss-api-key">FastMoss API Key</label>
-          <input id="fastmoss-api-key" name="apiKey" type="password" maxlength="1024" autocomplete="off" spellcheck="false" required>
-          <button type="submit">应用 API Key</button>
-          <button id="check-fastmoss-connection" class="ghost" type="button">检查 FastMoss 连接</button>
-          <button id="test-fastmoss-api" class="ghost" type="button">测试 TikTok Shop 查询</button>
-          <a href="https://developers.fastmoss.com/zh/docs/mcp/setup.html" target="_blank" rel="noopener noreferrer">OAuth 授权说明</a>
-        </form>
-        <p class="footnote">页面应用的 Key 仅在本次服务运行期间有效。重启后继续使用可设置 AUTO_PICK_FASTMOSS_API_KEY。</p>
-        <h3>淘宝联盟</h3>
-        <p id="retail-api-state" role="status"></p>
-        <p class="hint">在服务进程中设置 AUTO_PICK_TBK_APP_KEY、AUTO_PICK_TBK_APP_SECRET、AUTO_PICK_TBK_SESSION、AUTO_PICK_TBK_ADZONE_ID 后重启选品台。</p>
-      </section>
 
       <div id="analysis-settings" class="card">
         <h2>选品分析方式</h2>
@@ -127,12 +104,57 @@
           <span id="assistant-connection-status" class="footnote" role="status">尚未检测</span>
         </div>
       </div>
-      <section class="card" aria-labelledby="decision-settings-title">
-        <h2 id="decision-settings-title">方向判定口径</h2>
-        <div id="decision-policy-settings"></div>
+      </section><!-- /config-common -->
+
+      <!-- 组 2：数据源 -->
+      <section id="config-source" class="config-group" data-config-group aria-label="数据源配置" hidden>
+      <section id="connections" class="card">
+        <h2>第三方连接</h2>
+        <p class="hint">各数据源使用自己的连接，查询可能消耗服务商额度。</p>
+        <h3>LinkFox</h3>
+        <p id="linkfox-connection" role="status"></p>
+        <p class="hint">1688、亚马逊和 Ozon 的站内直查需要本机服务获得 LinkFox 凭据。Codex 的登录状态和 1688 网页登录状态分别属于各自的服务。<a href="https://wiki.linkfox.com/integrations/codex" target="_blank" rel="noopener noreferrer">LinkFox 接入说明</a></p>
+        <form id="linkfox-key-form" class="inline-actions">
+          <label for="linkfox-api-key">LinkFox API Key</label>
+          <input id="linkfox-api-key" name="apiKey" type="password" maxlength="1024" autocomplete="off" spellcheck="false" required>
+          <button type="submit">应用 API Key</button>
+          <button id="check-linkfox-connection" class="ghost" type="button">检查 LinkFox 连接</button>
+          <button id="test-linkfox-api" class="ghost" type="button">测试 1688 查询</button>
+        </form>
+        <p class="footnote">在此应用的 Key 仅在本次服务运行期间有效。需要重启后继续使用时，可设置环境变量 LINKFOX_AGENT_API_KEY。</p>
+        <h3>FastMoss</h3>
+        <p class="hint">查 TikTok Shop 的热销商品和趋势。</p>
+        <p id="fastmoss-connection" role="status"></p>
+        <form id="fastmoss-key-form" class="inline-actions">
+          <label for="fastmoss-api-key">FastMoss API Key</label>
+          <input id="fastmoss-api-key" name="apiKey" type="password" maxlength="1024" autocomplete="off" spellcheck="false" required>
+          <button type="submit">应用 API Key</button>
+          <button id="check-fastmoss-connection" class="ghost" type="button">检查 FastMoss 连接</button>
+          <button id="test-fastmoss-api" class="ghost" type="button">测试 TikTok Shop 查询</button>
+          <a href="https://developers.fastmoss.com/zh/docs/mcp/setup.html" target="_blank" rel="noopener noreferrer">OAuth 授权说明</a>
+        </form>
+        <p class="footnote">页面应用的 Key 仅在本次服务运行期间有效。重启后继续使用可设置 AUTO_PICK_FASTMOSS_API_KEY。</p>
+        <h3>淘宝联盟</h3>
+        <p id="retail-api-state" role="status"></p>
+        <p class="hint">在服务进程中设置 AUTO_PICK_TBK_APP_KEY、AUTO_PICK_TBK_APP_SECRET、AUTO_PICK_TBK_SESSION、AUTO_PICK_TBK_ADZONE_ID 后重启选品台。</p>
       </section>
-      <section class="card" aria-labelledby="data-management-title">
-        <h2 id="data-management-title">数据管理</h2>
+      <section class="card">
+        <h2>调用账本</h2>
+        <div id="api-usage" role="status" class="hint">读取本机调用记录…</div>
+        <p class="footnote">只显示本机记录的调用次数、结果与配额信号，不含费用金额、API Key 或查询词；遇到配额不足仅提示，不会自动重试或切换数据源。</p>
+      </section>
+      </section><!-- /config-source -->
+
+      <!-- 组 3：高级与危险 -->
+      <section id="config-advanced" class="config-group" data-config-group aria-label="高级与危险配置" hidden>
+      <details class="card config-risk-card">
+        <summary><span class="config-risk-badge">高级</span>方向判定口径</summary>
+        <p class="hint">阈值与分级口径。修改会生成新版本；「确认启用正式判定」会让新口径正式生效，请先用试算确认。</p>
+        <div id="decision-policy-settings"></div>
+      </details>
+      <details class="card config-risk-card">
+        <summary><span class="config-risk-badge danger">危险</span>数据管理</summary>
+        <p class="hint">撤销、恢复与清空。清空全部采集数据后可用「恢复」或下方「已删除记录」找回；清空操作会二次确认。</p>
         <div class="inline-actions">
           <button id="btn-undo" class="ghost">撤销</button>
           <button id="btn-restore" class="ghost">恢复</button>
@@ -142,7 +164,8 @@
           <summary>已删除记录</summary>
           <div id="deleted-collection-list" class="list"></div>
         </details>
-      </section>
+      </details>
+      </section><!-- /config-advanced -->
     </section>
 
     <section id="panel-workbench" class="panel" aria-labelledby="tab-workbench">
@@ -181,6 +204,7 @@
           <a id="task-results-link" href="#results" class="host-launch" hidden>查看本轮结果</a>
         </div>
         <div id="task-progress" class="list"></div>
+        <p class="a4-guardrail">采集只取页面公开字段；登录由你本人在浏览器窗口完成，不绕验证码、不绕风控；控制频率，可随时停止，已采数据保留。</p>
         <div id="task-message" class="hint"></div>
       </div>
 
@@ -216,15 +240,42 @@
       <div id="results" class="card" data-workspace-view="results" hidden>
         <h2>选品结果</h2>
         <p class="hint">领先标的（被代拍的品）是经验信号、非预测结论；默认参与排序，可临时关闭看原序，也可看反例。</p>
+
+        <!-- 判断前置：本轮关注点透镜（只读，不隐藏任何样本） -->
+        <section id="focus-lens" class="focus-lens" aria-label="本轮关注点" hidden>
+          <svg width="18" height="18" style="color:var(--color-primary-600);margin-top:2px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4-4"/></svg>
+          <div style="flex:1;min-width:0">
+            <div class="eyebrow">本轮关注点 · 只作判断口径，不隐藏任何已采样本</div>
+            <p id="focus-goal" class="focus-goal"></p>
+            <div id="focus-tags" class="focus-tags"></div>
+          </div>
+        </section>
+
+        <!-- 判断前置：可信度四格（带分母与单位）。口径：按当前结果集（接口返回行）计算；缺口筛选只改显示不影响分母；非领先/检索词/预算筛选会改变结果集与分母 -->
+        <section id="trust-strip" class="trust-strip" aria-label="当前结果数据可用率" hidden>
+          <div class="trust-caption">当前结果可用率 · 按当前列表对应的样本计算；「只看有缺口」只改显示、不影响分母；「只看非领先」与检索词/预算筛选会改变样本集，分母随之变化</div>
+          <div class="trust-metric"><div class="k">可核对样本</div><div class="v" id="trust-sample">—</div></div>
+          <div class="trust-metric"><div class="k">标题可用</div><div class="v" id="trust-title">—</div></div>
+          <div class="trust-metric"><div class="k">规格可用</div><div class="v" id="trust-spec">—</div></div>
+          <div class="trust-metric"><div class="k">展示价可用</div><div class="v" id="trust-price">—</div></div>
+        </section>
+        <p id="trust-declaration" class="trust-decl" hidden>便利样本；价格是页面展示价，不是实际报价或到手成本；销量为页面展示档位，非真实成交；单期样本不描述趋势。未获取字段留空，不填 0。</p>
+
+        <!-- B：钉住某一轮做同屏对照。只读快照，不参与筛选勾选、不改数据。 -->
+        <section id="pinned-card" class="pinned-card" aria-label="钉住轮次对照" hidden></section>
+
         <div class="run-strip" id="run-strip">
           <button id="scope-latest" class="scope active" type="button">本轮 · <span id="latest-count">0</span> 条</button>
           <button id="scope-all" class="scope ghost" type="button">全部累计 · <span id="all-count">0</span> 条</button>
           <label class="scope-picker">历史轮次
             <select id="scope-select" aria-label="切换历史轮次"><option value="">选择轮次</option></select>
           </label>
+          <button id="btn-pin" class="ghost" type="button" aria-pressed="false" title="钉住当前轮，切到别的轮次即可同屏对照；刷新页面后自动恢复">钉住本轮对照</button>
           <span id="scope-note" class="footnote"></span>
         </div>
         <div id="run-outcome" class="plan-summary" role="status"></div>
+        <p id="results-empty" class="workspace-empty" role="status" hidden></p>
+        <div id="result-visuals">
         <section id="observation-grid" class="observation-grid" aria-label="本轮观察速览" hidden>
           <div class="obs-cell" data-kind="observe"><h4>观察</h4><p id="obs-observe"></p></div>
           <div class="obs-cell" data-kind="basis"><h4>依据</h4><p id="obs-basis"></p></div>
@@ -247,6 +298,7 @@
           <label class="product-chart-filter">商品方向 <select id="product-chart-select"></select></label>
         </section>
         </div>
+        </div>
         <details class="result-facts-details">
           <summary>查看统计口径与查询明细</summary>
           <div id="facts-content" class="result-facts"></div>
@@ -256,10 +308,19 @@
           <summary>需求侧线索</summary>
           <div id="demand-signals-content" class="result-facts"></div>
         </details>
-        <h3 class="result-table-heading">商品明细</h3>
+        <div id="result-detail-section">
+        <h3 class="result-table-heading">候选与明细</h3>
+        <div class="result-toolbar" role="group" aria-label="明细视图与筛选">
+          <div class="seg" role="group" aria-label="视图切换">
+            <button type="button" id="view-cards" aria-pressed="true">卡片</button>
+            <button type="button" id="view-table" aria-pressed="false">表格</button>
+          </div>
+          <button id="btn-temp-off" class="ghost" aria-pressed="true">领先标的优先</button>
+          <button id="btn-counter" class="ghost" aria-pressed="false">只看非领先</button>
+          <button id="btn-gap" class="ghost" aria-pressed="false">有缺口的</button>
+          <span id="view-count" class="footnote" style="margin-left:auto"></span>
+        </div>
         <div class="inline-actions">
-          <button id="btn-temp-off" class="ghost">临时关闭领先优先</button>
-          <button id="btn-counter" class="ghost">反例视图</button>
           <details class="more-actions">
             <summary>更多</summary>
             <div class="more-actions-menu">
@@ -271,10 +332,14 @@
           <span id="evidence-status" role="status"></span>
           <button id="btn-clear-evidence" class="ghost" type="button">返回全部明细</button>
         </div>
-        <h2 id="result-table-title" tabindex="-1">商品明细表</h2>
+        <h2 id="result-table-title" tabindex="-1">商品明细</h2>
         <p id="result-page-status" class="footnote" role="status"></p>
+        <!-- 共用选择操作条：置于双视图之外，卡片/表格视图下均可见可用 -->
+        <div id="selection-actions" class="inline-actions"></div>
+        <div id="result-cards" class="result-cards"></div>
         <div id="result-list" class="list"></div>
         <nav id="result-pagination" class="result-pagination" aria-label="商品明细分页" hidden></nav>
+        </div>
       </div>
 
       <section id="retail-research" class="card" data-workspace-view="retail-research" hidden>

@@ -248,6 +248,7 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
     const requestedSession = clean(input.assistantSessionId, 180);
     const assistantSessionId = existing?.assistant_session_id || (!existing && requestedSession &&
       (await analysis.get(`session:${requestedSession}`)).data?.session_id === requestedSession ? requestedSession : undefined);
+    const decision = ['investigate', 'sample', 'pause', 'abandon'].includes(input.decision) ? input.decision : null;
     const record = {
       ...(assistantSessionId && { assistant_session_id: assistantSessionId }),
       id, version: (existing?.version || 0) + 1, title, platform: input.platform, market,
@@ -259,10 +260,19 @@ export function createDecisionChecklist(analysis, snapshots, runs, counterexampl
         sales_signal: report.items?.some((item) => Number.isFinite(item.units_sold) && item.units_sold > 0 && item.sales_basis),
         scope: matches ? 'target_market' : 'reference' } : null,
       demand: matches ? 'target_market_signal' : 'pending',
-      decision: ['investigate', 'sample', 'pause', 'abandon'].includes(input.decision) ? input.decision : null,
+      decision,
       updated_at: new Date().toISOString(),
     };
-    if (existing?.decision_layer) {
+    // B 方案：首次保存决定即建层留痕；无决定值（只存方向/字段）不建层，避免空时间线。
+    // 首次建层只写决定事件——门禁快照是方向评估的产物，留到 updateDecisionLayer 再生成，不在此处伪造。
+    // 已有层沿用原语义：仅判定或依据（理由/下一步/放弃条件）变化才追加，重复保存不新增。
+    if (!existing?.decision_layer) {
+      if (decision) record.decision_layer = {
+        scope_revision: 1, evidence: [], snapshots: [], tasks: {},
+        decisions: [{ value: record.decision, recorded_at: record.updated_at, scope_revision: 1, gate_revision: null,
+          reason: record.fields.decision_reason, next_action: record.fields.next_action, stop_condition: record.fields.stop_condition }],
+      };
+    } else {
       const layer = existing.decision_layer;
       const scopeChanged = decisionScope(existing) !== decisionScope(record);
       const scoped = scopeChanged ? { ...layer, scope_revision: layer.scope_revision + 1, tasks: {},

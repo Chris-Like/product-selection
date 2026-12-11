@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDirectResearch } from '../../app/server/direct-research.ts';
+import { classifyOutcome } from '../../app/core/service/usage-ledger.ts';
 
 test('1688 保留供应商、阶梯价和起批量，按真实商品链接回填', async () => {
   const calls = [];
@@ -87,4 +88,52 @@ test('权限错误、上游空结果、市场或关键词不匹配可区分', as
   assert.match((await api.search({ ...input, query: '收纳' })).message, /俄语/);
   response = new Response(JSON.stringify({ code: '200', products: [] }));
   assert.deepEqual(await api.search(input), { ok: true, data: null });
+});
+
+test('成本账本只在真实请求后触发：本地拒绝不记账，配额错误按 402/429 归类', async () => {
+  const observed = [];
+  let response = new Response(JSON.stringify({ products: [{ asin: 'B1', title: 'Organizer' }] }));
+  const api = createDirectResearch({ env: { LINKFOX_AGENT_API_KEY: 'key' },
+    fetcher: async () => response,
+    observe: (entry) => observed.push(entry) });
+  await api.search({ platform: 'amazon', market: 'US', query: '收纳', limit: 10 });
+  assert.equal(observed.length, 1);
+  assert.equal(observed[0].provider, 'linkfox');
+  assert.equal(observed[0].operation, 'search');
+  assert.equal(observed[0].httpStatus, 200);
+  response = new Response('{}', { status: 429 });
+  await api.search({ platform: 'amazon', market: 'US', query: '收纳', limit: 10 });
+  assert.equal(observed[1].httpStatus, 429);
+  const badge = classifyOutcome({ ok: false, message: '配额不足或查询过于频繁' }, observed[1].httpStatus);
+  assert.equal(badge, 'quota');
+  await api.search({ platform: 'amazon', market: 'US', query: '', limit: 10 });
+  assert.equal(observed.length, 2);
+});
+
+test('账本钩子抛错不影响查询结果', async () => {
+  const api = createDirectResearch({ env: { LINKFOX_AGENT_API_KEY: 'key' },
+    fetcher: async () => new Response(JSON.stringify({ products: [{ asin: 'B1', title: 'Organizer' }] })),
+    observe: () => { throw new Error('ledger down'); } });
+  const result = await api.search({ platform: 'amazon', market: 'US', query: '收纳', limit: 10 });
+  assert.equal(result.ok, true);
+  assert.equal(result.data.items.length, 1);
+});
+
+test('账本记录真实耗时：429 与 fetch 失败路径都带 ms', async () => {
+  const observed = [];
+  const api = createDirectResearch({ env: { LINKFOX_AGENT_API_KEY: 'key' },
+    fetcher: async () => { await new Promise((r) => setTimeout(r, 3)); return new Response('{}', { status: 429 }); },
+    observe: (entry) => observed.push(entry) });
+  await api.search({ platform: 'amazon', market: 'US', query: '收纳', limit: 10 });
+  assert.equal(typeof observed[0].ms, 'number');
+  assert.ok(observed[0].ms >= 3);
+
+  const failedObserved = [];
+  const failing = createDirectResearch({ env: { LINKFOX_AGENT_API_KEY: 'key' },
+    fetcher: async () => { throw new Error('断网'); },
+    observe: (entry) => failedObserved.push(entry) });
+  await failing.search({ platform: 'amazon', market: 'US', query: '收纳', limit: 10 }).catch(() => null);
+  assert.equal(failedObserved.length, 1);
+  assert.equal(typeof failedObserved[0].ms, 'number');
+  assert.ok(failedObserved[0].ms >= 0);
 });

@@ -14,10 +14,18 @@ const $ = (id) => document.getElementById(id);
 const cssVar = (name, fallback) =>
   getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
 let counterView = false;
+// W1 核对判断屏：视图切换与本地筛选（都不改后端数据，只切显示）
+let resultView: 'cards' | 'table' = 'cards';
+let gapOnly = false;
+let focusBatchId: string | null = null;
+let focusRequest = 0; // W1 修复：关注点请求序号，切视图/切轮次时作废旧响应，防竞态
 let pollTimer = null;
 let badgeTimer = null;
 let currentScope = 'latest';
+// D：按轮次保存查看状态（筛选/勾选/视图/页码），切走再回来时还原。只影响显示，不动数据。
+const scopeViewState = new Map();
 let runsCache = [];
+let resultRuns = [];
 let authStatesCache = {};
 let authPollTimer = null;
 let sessionToken = '';
@@ -34,6 +42,27 @@ let factsRequest = 0;
 let resultRequest = 0;
 let evidenceFilter = null;
 let resultRows = [];
+// B：钉住对照——冻结某一轮的只读快照；facts 缓存供钉住时取方向分布，均为已加载的真实数据。
+const PIN_STORAGE_KEY = 'auto-pick-pinned-round';
+/** 刷新后自动恢复：钉住态落本地；展开态只在内存，刷新后默认收起（同轮时主区就是它，默认即最优）。 */
+function savePinnedState() {
+  try {
+    if (pinnedSnapshot) localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify(pinnedSnapshot));
+    else localStorage.removeItem(PIN_STORAGE_KEY);
+  } catch { /* 本地存储不可用时退化为内存态，不阻断对照 */ }
+}
+function restorePinnedState() {
+  try {
+    const p = JSON.parse(localStorage.getItem(PIN_STORAGE_KEY) || 'null');
+    if (!p || typeof p.batch !== 'string' || typeof p.total !== 'number') return null;
+    // 兼容旧快照（无 asOf）：留空即可，卡上据有无时刻决定是否显示，不阻断恢复。
+    return { ...p, asOf: typeof p.asOf === 'string' ? p.asOf : null, queries: Array.isArray(p.queries) ? p.queries : [] };
+  } catch { return null; }
+}
+let pinnedSnapshot = restorePinnedState();
+let pinExpanded = false; // 切回钉住的同一轮时是否展开卡；刷新后默认收起，点「展开对照」才展开
+let factsCache = null;
+let factsCacheBatch = null;
 let resultPage = 1;
 let resultPageSize = 20;
 let resultFilterKey = '';
@@ -320,6 +349,148 @@ function renderObservationGrid(facts) {
   grid.hidden = false;
 }
 
+/**
+ * W1 关注点透镜：读取 GET /api/intent 的 focus_scene / falsifier，只读展示。
+ * 硬约束：只作判断口径，不隐藏任何样本；缺失字段留空显示"本轮未设置"，不编造。
+ */
+async function loadFocusLens(batchId) {
+  const lens = $('focus-lens');
+  const goals = $('focus-tags');
+  clearNode(goals);
+  // 每次调用先递增序号：切到「全部」或另一轮时，任何在途旧请求回来都会被丢弃。
+  const request = ++focusRequest;
+  if (!batchId || batchId === 'all') { lens.hidden = true; return; }
+  focusBatchId = batchId;
+  let intent = null;
+  try {
+    const r = await api(`/api/intent?batchId=${encodeURIComponent(batchId)}`);
+    if (r.ok) intent = r.data;
+  } catch { /* 读取失败时降级为不显示透镜，不影响结果表 */ }
+  if (request !== focusRequest) return;
+  const focus = (intent?.focus_scene || '').trim();
+  const falsifier = (intent?.falsifier || '').trim();
+  if (!focus && !falsifier) { lens.hidden = true; return; }
+  $('focus-goal').textContent = focus || '本轮未设置关注场景，以下口径来自反例设置。';
+  if (focus) goals.append(el('span', { class: 'focus-tag', text: `关注 · ${focus.length > 32 ? focus.slice(0, 32) + '…' : focus}`, title: focus }));
+  if (falsifier) goals.append(el('span', { class: 'focus-tag', dataset: { kind: 'exclude' },
+    text: `反例 · ${falsifier.length > 32 ? falsifier.slice(0, 32) + '…' : falsifier}`, title: falsifier }));
+  lens.hidden = false;
+}
+
+/**
+ * W1 可信度四格：按当前接口返回的 resultRows 计算「当前结果可用率」，带分母与单位。
+ * 口径：「只看有缺口」是显示层筛选，不改结果集与分母；「只看非领先」与检索词/预算筛选走服务端，
+ * 会改变结果集与分母；字段缺失计为不可用但不删除行；不生成综合分。
+ */
+// 字段可用判定：有 field_status 时按状态（"值异常"不计可用），仅旧记录缺状态时回退按有值。
+function fieldUsable(snapshot, key) {
+  const status = snapshot?.field_status?.[key];
+  if (status != null && status !== '') return status === '正常';
+  return snapshot?.[key] != null && snapshot?.[key] !== '';
+}
+/** 从任意 rows 计算可信度，供本轮四格与钉住卡共用同一口径，避免两处漂移。 */
+function trustMetrics(rows) {
+  return {
+    total: rows.length,
+    titleOk: rows.filter((r) => fieldUsable(r.snapshot, 'title')).length,
+    specOk: rows.filter((r) => fieldUsable(r.snapshot, 'spec')).length,
+    priceOk: rows.filter((r) => fieldUsable(r.snapshot, 'price')).length,
+  };
+}
+function renderTrustStrip() {
+  const strip = $('trust-strip');
+  const decl = $('trust-declaration');
+  const { total, titleOk, specOk, priceOk } = trustMetrics(resultRows);
+  if (!total) { strip.hidden = true; decl.hidden = true; return; }
+  const pct = (n) => `${Math.round((n / total) * 100)}%`;
+  $('trust-sample').replaceChildren(document.createTextNode(String(total)), el('small', { text: ' 条原页记录' }));
+  $('trust-title').replaceChildren(document.createTextNode(`${titleOk}/${total}`), el('small', { text: ` ${pct(titleOk)}` }));
+  $('trust-spec').replaceChildren(document.createTextNode(`${specOk}/${total}`), el('small', { text: ` ${pct(specOk)}` }));
+  $('trust-price').replaceChildren(document.createTextNode(`${priceOk}/${total}`), el('small', { text: ` ${pct(priceOk)}` }));
+  strip.hidden = false;
+  decl.hidden = false;
+}
+
+/** B：钉住当前轮做只读对照。快照来自已加载的 resultRows / facts，不新发请求、不改数据。 */
+function pinCurrentRound() {
+  const metrics = trustMetrics(resultRows);
+  if (!metrics.total) { toast('本轮没有可对照的商品，先切换有数据的轮次。', { error: true }); return; }
+  const scopeWas = currentScope;
+  const label = scopeLabel();
+  const realBatch = scopeWas === 'latest' ? latestBatchId() : scopeWas;
+  const queries = factsCacheBatch === realBatch
+    ? (factsCache?.queries || []).map((q) => ({ keyword: q.keyword || '默认入口', count: q.raw_observation_count || 0, role: q.role }))
+    : [];
+  // 记真实 batchId：切回同一真实轮（无论用 latest 还是历史项进入）都应视作同一轮、隐藏对照卡。
+  pinnedSnapshot = { label, scope: scopeWas, batch: realBatch, ...metrics, queries, asOf: new Date().toISOString() };
+  pinExpanded = true; // 刚钉住就展示卡内容，让用户看清钉住的是什么
+  savePinnedState();
+  renderPinnedCard();
+  syncPinButton();
+  toast('已钉住本轮。现在切换到其他轮次，即可同屏对照；刷新页面后也会自动恢复。');
+}
+/** "本轮"对应的真实 batchId，用于判断 factsCache 是否属于当前本轮。 */
+function latestBatchId() {
+  return runsCache[runsCache.length - 1]?.batch_id || null;
+}
+function syncPinButton() {
+  $('btn-pin').textContent = pinnedSnapshot ? '取消钉住' : '钉住本轮对照';
+  $('btn-pin').setAttribute('aria-pressed', String(Boolean(pinnedSnapshot)));
+}
+function unpinRound() {
+  pinnedSnapshot = null;
+  pinExpanded = false;
+  savePinnedState();
+  renderPinnedCard();
+  syncPinButton();
+}
+function renderPinnedCard() {
+  const card = $('pinned-card');
+  if (!pinnedSnapshot) { card.hidden = true; clearNode(card); card.classList.remove('is-collapsed'); return; }
+  const currentBatch = currentScope === 'latest' ? latestBatchId()
+    : currentScope === 'all' ? null : currentScope;
+  const sameRound = Boolean(currentBatch && currentBatch === pinnedSnapshot.batch);
+  card.hidden = false;
+  clearNode(card);
+  // 刷新恢复后若又切回钉住的同一真实轮：收成一条提示，点「展开对照」恢复，不再完全消失。
+  if (sameRound && !pinExpanded) {
+    card.classList.add('is-collapsed');
+    const snapAt = pinnedSnapshot.asOf ? ` · 快照于 ${fmtTime(pinnedSnapshot.asOf)}` : '';
+    card.append(
+      el('span', { class: 'pin-collapsed-text', text: `已钉住「${pinnedSnapshot.label}」${snapAt} · 当前就是这一轮，切到其他轮次即可同屏对照。` }),
+      el('button', { type: 'button', class: 'ghost', text: '展开对照', onclick: () => { pinExpanded = true; renderPinnedCard(); } }),
+      el('button', { type: 'button', class: 'ghost', text: '取消钉住', onclick: unpinRound }),
+    );
+    return;
+  }
+  card.classList.remove('is-collapsed');
+  const p = pinnedSnapshot;
+  const pct = (n) => `${Math.round((n / p.total) * 100)}%`;
+  const headActions = [];
+  if (sameRound) headActions.push(el('button', { type: 'button', class: 'ghost', text: '收起', onclick: () => { pinExpanded = false; renderPinnedCard(); } }));
+  headActions.push(el('button', { type: 'button', class: 'ghost', text: '取消钉住', onclick: unpinRound }));
+  const head = el('div', { class: 'pin-head' }, [
+    el('span', { class: 'pin-title', text: `钉住对照 · ${p.label}（${p.total} 条）` }),
+    p.asOf ? el('span', { class: 'pin-snap-at', text: `快照于 ${fmtTime(p.asOf)} · 非实时` }) : null,
+    el('div', { class: 'pin-head-actions' }, headActions),
+  ]);
+  const metrics = el('div', { class: 'pin-metrics' }, [
+    el('span', {}, [el('b', { text: '标题可用 ' }), `${p.titleOk}/${p.total} ${pct(p.titleOk)}`]),
+    el('span', {}, [el('b', { text: '规格可用 ' }), `${p.specOk}/${p.total} ${pct(p.specOk)}`]),
+    el('span', {}, [el('b', { text: '展示价可用 ' }), `${p.priceOk}/${p.total} ${pct(p.priceOk)}`]),
+  ]);
+  card.append(head, metrics);
+  if (p.queries.length) {
+    const dirs = el('div', { class: 'pin-dirs' });
+    dirs.append(el('span', { class: 'pin-dirs-label', text: '按检索词方向：' }));
+    for (const q of p.queries) dirs.append(el('span', { class: 'pin-dir' }, [
+      `${q.keyword} ${q.count} 条`, q.role === 'control' ? el('em', { text: ' 对照词' }) : null,
+    ]));
+    card.append(dirs);
+  }
+  card.append(el('p', { class: 'pin-note', text: '只做本轮与钉住轮的差异观察，不描述趋势；展示价不是报价或到手成本。' }));
+}
+
 async function loadFacts(batchId) {
   const request = ++factsRequest;
   const box = $('facts-content');
@@ -327,7 +498,7 @@ async function loadFacts(batchId) {
   renderObservationGrid(null);
   if (!batchId) {
     showProductChart([]);
-    const entries = currentScope === 'all' ? runsCache.slice(-8).reverse().map((run) => ({
+    const entries = currentScope === 'all' ? resultRuns.slice(-8).reverse().map((run) => ({
       label: batchLabel(run.batch_id), value: run.stored || 0, batch: run.batch_id,
     })) : [];
     showResultChart('各轮采集条数', '最近 8 轮以内的入库观察。点击条形查看对应轮次。', entries, (entry) => setScope(entry.batch));
@@ -336,6 +507,8 @@ async function loadFacts(batchId) {
   const r = await api(`/api/facts?batchId=${encodeURIComponent(batchId)}`);
   if (request !== factsRequest) return;
   const facts = r.data;
+  factsCache = facts;
+  factsCacheBatch = batchId;
   renderObservationGrid(facts);
   box.append(counterexampleEditor(batchId, projectData, projectData));
   if (!facts?.raw_observation_count && !facts?.queries?.length) {
@@ -370,7 +543,8 @@ async function loadFacts(batchId) {
     evidenceFilter = query || budgetGroup ? { batchId, queryId: query?.query_id, keyword: query?.keyword, budgetGroup, budgetLabel } : null;
     if (counterView) {
       counterView = false;
-      $('btn-counter').textContent = '反例视图';
+      $('btn-counter').textContent = '只看非领先';
+      $('btn-counter').setAttribute('aria-pressed', 'false');
     }
     await loadResults();
     if (evidenceFilter) $('btn-clear-evidence').focus({ preventScroll: true });
@@ -517,9 +691,30 @@ async function loadDemandSignals() {
 }
 
 let mountedChecklistSeed: string | null = null;
+/**
+ * 配置页分组切换：常用 / 数据源 / 高级与危险。
+ * 只切 DOM 显隐与导航高亮，不改 hash（# 已被 workspace 路由占用）、不新增 tab。
+ */
+function showConfigGroup(groupId) {
+  const nav = $('config-nav');
+  if (!nav) return;
+  const valid = [...nav.querySelectorAll('[data-config-goto]')].map((button) => button.dataset.configGoto);
+  const target = valid.includes(groupId) ? groupId : 'config-common';
+  for (const group of document.querySelectorAll('[data-config-group]')) {
+    group.hidden = group.id !== target;
+  }
+  for (const button of nav.querySelectorAll('[data-config-goto]')) {
+    const active = button.dataset.configGoto === target;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  }
+}
+
 function showWorkspace(view, updateUrl = true, checklistSeed) {
   const isConfig = view === 'config';
   if (isConfig) {
+    showConfigGroup($('config-nav')?.querySelector('[aria-current="true"]')?.dataset.configGoto || 'config-common');
     void checkLinkFoxConnection();
     void loadSites();
   }
@@ -841,6 +1036,15 @@ const STATE_TEXT = {
   not_started: '未开始',
 };
 
+function captureStatusText(site) {
+  const status = site.status;
+  if (status === 'done') return site.stored ? `完成 · ${site.stored} 条` : `未采到：${site.reason || '页面未返回可用样本'}`;
+  if (['failed', 'rule_missing', 'auth_required', 'auth_expired', 'captcha_blocked', 'disabled'].includes(status)) {
+    return `未采到：${site.reason || STATE_TEXT[status] || '未成功'}`;
+  }
+  return STATE_TEXT[status] || status || '待运行';
+}
+
 function renderProgress(task) {
   displayedTask = taskKey(task);
   captureRunning = task?.state === 'running';
@@ -859,15 +1063,17 @@ function renderProgress(task) {
   }
   const box = $('task-progress');
   clearNode(box);
-  if (task?.state === 'running' && task.sites?.length) {
-    const processed = task.sites.filter((site) => !['pending', 'running'].includes(site.status)).length;
-    box.append(el('p', { class: 'hint', text: `已处理 ${processed} 个搜索词，继续采集中。` }));
+  const sites = task?.sites || [];
+  const processed = sites.filter((site) => !['pending', 'running'].includes(site.status)).length;
+  const stored = sites.reduce((total, site) => total + (site.stored || 0), 0);
+  if (task?.state === 'running' && sites.length) {
+    box.append(el('p', { class: 'hint', text: `正在采集，已处理 ${processed} / ${sites.length} 个搜索词，已记录 ${stored} 条。` }));
   }
-  for (const s of task?.sites || []) {
+  for (const s of sites) {
+    const missing = ['failed', 'rule_missing', 'auth_required', 'auth_expired', 'captcha_blocked', 'disabled'].includes(s.status) || (s.status === 'done' && !s.stored);
     box.appendChild(el('div', { class: 'row' }, [
-      el('span', { class: 'grow', text: [s.name || s.site_id, s.keyword].filter(Boolean).join(' · ') }),
-      tag(STATE_TEXT[s.status] || s.status, s.status === 'done' ? 'ok' : (s.status === 'failed' || s.status === 'captcha_blocked') ? 'warn' : ''),
-      el('span', { class: 'footnote', text: s.reason || '' }),
+      el('span', { class: 'grow', text: [s.name || s.site_id, s.keyword, s.page != null ? `第 ${s.page} 页` : ''].filter(Boolean).join(' · ') }),
+      tag(captureStatusText(s), s.status === 'done' && s.stored ? 'ok' : missing ? 'warn' : ''),
       s.stored != null ? el('span', { class: 'footnote', text: `入库 ${s.stored} 条` }) : null,
     ]));
   }
@@ -920,11 +1126,11 @@ async function loadState() {
 function scopeLabel() {
   if (currentScope === 'latest') return '本轮';
   if (currentScope === 'all') return '累计';
-  const i = runsCache.findIndex((r) => r.batch_id === currentScope);
+  const i = resultRuns.findIndex((r) => r.batch_id === currentScope);
   return i >= 0 ? `第 ${i + 1} 轮` : '历史轮次';
 }
 function batchLabel(id) {
-  const i = runsCache.findIndex((r) => r.batch_id === id);
+  const i = resultRuns.findIndex((r) => r.batch_id === id);
   return i >= 0 ? `#${i + 1}` : '—';
 }
 function updateScopeButtons() {
@@ -936,20 +1142,69 @@ function updateScopeButtons() {
   $('scope-select').value = (currentScope === 'latest' || currentScope === 'all') ? '' : currentScope;
 }
 
+/** D：把当前轮次的查看状态存起来，切回来时原样还原；只含显示态，不含 resultRows/后端数据。 */
+function saveViewState(scope) {
+  scopeViewState.set(scope, {
+    gapOnly, resultView, counterView, resultPage, resultFilterKey,
+    scrollY: window.scrollY,
+    evidenceFilter: evidenceFilter ? { ...evidenceFilter } : null,
+    selection: [...comparisonSelection.entries()],
+  });
+}
+function restoreViewState(scope) {
+  const saved = scopeViewState.get(scope);
+  if (saved) {
+    gapOnly = saved.gapOnly;
+    resultView = saved.resultView;
+    counterView = saved.counterView;
+    resultPage = saved.resultPage;
+    resultFilterKey = saved.resultFilterKey || '';
+    evidenceFilter = saved.evidenceFilter ? { ...saved.evidenceFilter } : null;
+    comparisonSelection.clear();
+    for (const [id, value] of saved.selection) comparisonSelection.set(id, value);
+  } else {
+    // 首次访问某轮：回到干净默认态（默认即最优）
+    gapOnly = false;
+    resultView = 'cards';
+    counterView = false;
+    resultPage = 1;
+    resultFilterKey = '';
+    evidenceFilter = null;
+    comparisonSelection.clear();
+  }
+  // 同步按钮外观，避免状态还原了但按钮显示旧值
+  $('btn-gap').setAttribute('aria-pressed', String(gapOnly));
+  $('btn-counter').textContent = counterView ? '返回全部' : '只看非领先';
+  $('btn-counter').setAttribute('aria-pressed', String(counterView));
+  $('view-cards').setAttribute('aria-pressed', String(resultView === 'cards'));
+  $('view-table').setAttribute('aria-pressed', String(resultView === 'table'));
+  $('result-cards').hidden = resultView !== 'cards';
+  $('result-list').classList.toggle('hidden', resultView !== 'table');
+}
+
 async function setScope(scope) {
-  evidenceFilter = null;
-  currentScope = scope;
+  if (scope !== currentScope) {
+    saveViewState(currentScope);   // 先存当前轮，再切走
+    currentScope = scope;
+    restoreViewState(scope);       // 还原目标轮（含 evidenceFilter，须在 loadResults 前）
+  }
   if (workspaceView === 'results') history.replaceState(null, '', resultUrl(scope));
   updateScopeButtons();
   await loadResults();
   await loadRuns();
+  // 滚动位置在 DOM 重建后再还原，且不超过当前页最大可滚动距离。
+  const saved = scopeViewState.get(scope);
+  if (saved && Number.isFinite(saved.scrollY)) {
+    window.scrollTo({ top: Math.min(saved.scrollY, Math.max(0, document.body.scrollHeight - window.innerHeight)), behavior: 'instant' });
+  }
 }
 
 async function loadRuns() {
   const r = await api('/api/runs');
   runsCache = r.data || [];
   renderAuthAlert();
-  $('runs-count').textContent = String(runsCache.length);
+  resultRuns = runsCache.filter((run) => run.ended_at && run.stored > 0);
+  $('runs-count').textContent = String(resultRuns.length);
   const latest = runsCache[runsCache.length - 1];
   const selected = currentScope === 'latest' ? latest : runsCache.find((run) => run.batch_id === currentScope);
   await loadFacts(selected?.batch_id);
@@ -957,10 +1212,10 @@ async function loadRuns() {
   const sel = $('scope-select');
   clearNode(sel);
   sel.appendChild(el('option', { value: '', text: '选择轮次' }));
-  const newestFirst = runsCache.slice().reverse();
+  const newestFirst = resultRuns.slice().reverse();
   for (let i = 0; i < newestFirst.length; i += 1) {
     const run = newestFirst[i];
-    const n = runsCache.length - i;
+    const n = resultRuns.length - i;
     sel.appendChild(el('option', {
       value: run.batch_id,
       text: `#${n} · ${fmtTime(run.started_at)} · ${STATE_TEXT[run.state] || run.state} · ${run.stored || 0} 条`,
@@ -970,14 +1225,14 @@ async function loadRuns() {
 
   const box = $('run-list');
   clearNode(box);
-  if (!runsCache.length) {
-    box.appendChild(el('div', { class: 'hint', text: '点一次「采集」就会生成一条记录，失败或未开始也会留痕。' }));
+  if (!resultRuns.length) {
+    box.appendChild(el('div', { class: 'hint', text: '暂无有商品入库的采集轮次。' }));
     return;
   }
   for (let i = 0; i < newestFirst.length; i += 1) {
     const run = newestFirst[i];
-    const n = runsCache.length - i;
-    const isCurrent = currentScope === run.batch_id || (currentScope === 'latest' && i === 0);
+    const n = resultRuns.length - i;
+    const isCurrent = currentScope === run.batch_id || (currentScope === 'latest' && run.batch_id === latest?.batch_id);
     const siteSummary = (run.sites || [])
       .map((s) => `${s.name || s.site_id}：${STATE_TEXT[s.status] || s.status}`)
       .join(' · ');
@@ -1042,6 +1297,14 @@ async function loadResults() {
   $('result-chip').textContent = `${scopeLabel()} ${counts.scope ?? 0} 条`;
   const activeRun = runsCache.find((x) => x.batch_id === d.activeBatchId);
   renderRunOutcome(activeRun, counts.scope);
+  const emptyScope = counts.scope === 0 && !d.rows?.length;
+  const empty = $('results-empty');
+  empty.hidden = !emptyScope;
+  if (emptyScope) empty.textContent = activeRun?.state === 'running' ? '采集中，暂无商品数据。'
+    : currentScope === 'all' ? '暂无商品数据。' : '本轮暂无商品数据。';
+  $('result-detail-section').hidden = emptyScope;
+  $('result-visuals').hidden = emptyScope;
+  $('btn-pin').disabled = emptyScope && !pinnedSnapshot;
   const plannedQueries = activeRun?.plan_units?.length ? activeRun.plan_units : null;
   const finishedQueries = activeRun?.sites?.filter((site) => site.query_id && site.status === 'done') || [];
   $('scope-note').textContent = activeRun
@@ -1060,20 +1323,42 @@ async function loadResults() {
   ].join(' · ');
 
   resultRows = d.rows || [];
+  // 可信度四格按当前结果集（接口返回行）计算；关注点透镜读取本轮 intent。
+  // 「只看有缺口」是显示层筛选，不改分母；「只看非领先」与检索词/预算筛选在服务端改变结果集，分母随之变化。
+  renderTrustStrip();
+  void loadFocusLens(currentScope === 'all' ? null : d.activeBatchId);
   $('evidence-controls').classList.toggle('hidden', !evidenceFilter);
   if (evidenceFilter) {
     const label = [evidenceFilter.keyword || '所有检索方向', evidenceFilter.budgetLabel].filter(Boolean).join(' · ');
     $('evidence-status').textContent = `${label} · 当前可见 ${resultRows.length} 条`;
   }
   renderResultTable();
+  renderPinnedCard();
 }
 
 const comparisonSelection = new Map();
 
+/** W1：一条观察是否"有缺口"——标题/规格/展示价任一未获取即算缺口，不填 0、不删行。 */
+function rowHasGap(row) {
+  const s = row.snapshot || {};
+  const missing = (v) => v == null || v === '';
+  return missing(s.title) || missing(s.spec) || missing(s.price);
+}
+
 function renderResultTable() {
   const box = $('result-list');
+  const cardBox = $('result-cards');
+  const actions = $('selection-actions');
   clearNode(box);
-  renderResultPagination();
+  clearNode(cardBox);
+  clearNode(actions);
+
+  // 本地"有缺口的"筛选：只改可见行，不改后端 resultRows。
+  const visibleRows = gapOnly ? resultRows.filter(rowHasGap) : resultRows;
+  renderResultPagination(visibleRows.length);
+  const countEl = $('view-count');
+  if (countEl) countEl.textContent = `显示 ${visibleRows.length} / ${resultRows.length} 条`;
+
   const compareStatus = el('span', { class: 'hint', role: 'status' });
   const compare = el('button', { type: 'button', text: '加入核对清单', onclick: () => {
     const candidates = [...comparisonSelection.values()];
@@ -1091,41 +1376,94 @@ function renderResultTable() {
     compareStatus.textContent = `已选 ${comparisonSelection.size} / 3 个候选`;
   };
   updateCompare();
-  if (resultRows.length || comparisonSelection.size) box.append(el('div', { class: 'inline-actions' }, [compare, clear, compareStatus]));
-  if (!resultRows.length) {
-    if (evidenceFilter) box.append(el('div', { class: 'hint', text: '这组条件下暂无可见观察。' }));
-    else if (counterView) box.append(el('div', { class: 'hint', text: '当前视图没有可展示的反例，可返回全部样本。' }));
-    else box.append(el('div', { class: 'workspace-empty', text: '本视图暂无商品。可切换历史轮次，或在选品任务发起采集。' }));
+  // W1 修复：操作条挂到双视图之外的共用容器，卡片视图下同样可见可用。
+  if (visibleRows.length || comparisonSelection.size) (actions || box).append(compare, clear, compareStatus);
+  if (!visibleRows.length) {
+    const emptyText = gapOnly ? '当前视图没有带缺口的样本，可关闭筛选查看全部。'
+      : evidenceFilter ? '这组条件下暂无可见观察。'
+      : counterView ? '当前视图没有可展示的非领先样本，可返回全部。'
+      : '本视图暂无商品。可切换历史轮次，或在选品任务发起采集。';
+    const target = resultView === 'cards' ? cardBox : box;
+    target.append(el('div', { class: 'workspace-empty', text: emptyText }));
     return;
   }
   const first = (resultPage - 1) * resultPageSize;
-  const rows = resultRows.slice(first, first + resultPageSize);
-  const table = el('table');
-  table.appendChild(el('thead', {}, [el('tr', {}, [
-    el('th', { text: '对照' }), el('th', { text: '商品' }), el('th', { text: '展示价', class: 'price-column' }),
-    el('th', { text: '店铺 / 站点' }), el('th', { text: '轮次' }), el('th', { text: '操作' }),
-  ])]));
-  const tbody = el('tbody');
+  const rows = visibleRows.slice(first, first + resultPageSize);
+  const tableRows: HTMLElement[] = [];
+
   for (const row of rows) {
     const s = row.snapshot;
-    const select = el('input', { type: 'checkbox', 'aria-label': `选择候选：${s.title || '未取得商品标题'}`,
-      disabled: s.record_status !== 'stored', onchange: () => {
-        if (!select.checked) comparisonSelection.delete(s.snapshot_id);
-        else if (comparisonSelection.size < 3) comparisonSelection.set(s.snapshot_id, {
-          batchId: s.batch_id, snapshotId: s.snapshot_id,
-          observation: { title: s.title, url: s.source_url, shop: s.shop_name || s.shop, site: snapshotSite(s),
-            thumbnail: s.thumbnail, image_url: s.image_url, price: s.price, priceType: s.price_type, spec: s.spec, pageKind: s.page_kind, observedAt: s.as_of },
-        });
-        else {
-          select.checked = false;
-          compareStatus.textContent = '最多选择 3 个候选，请先取消一项。';
-          return;
-        }
-        updateCompare();
-      } });
-    select.checked = comparisonSelection.has(s.snapshot_id);
     const isLead = Boolean(row.projection?.is_lead_marker);
-    const tr = el('tr', {}, [
+    const toggleSelect = (select) => {
+      if (!select.checked) comparisonSelection.delete(s.snapshot_id);
+      else if (comparisonSelection.size < 3) comparisonSelection.set(s.snapshot_id, {
+        batchId: s.batch_id, snapshotId: s.snapshot_id,
+        observation: { title: s.title, url: s.source_url, shop: s.shop_name || s.shop, site: snapshotSite(s),
+          thumbnail: s.thumbnail, image_url: s.image_url, price: s.price, priceType: s.price_type, spec: s.spec, pageKind: s.page_kind, observedAt: s.as_of },
+      });
+      else { select.checked = false; compareStatus.textContent = '最多选择 3 个候选，请先取消一项。'; return; }
+      updateCompare();
+    };
+    const markButton = () => el('button', {
+      class: 'ghost', text: isLead ? '取消打标' : '打标',
+      onclick: async () => {
+        const out = await post('/api/marker', { type: 'MARKER_SET', fingerprintId: row.fingerprintId, unset: isLead });
+        report(out, isLead ? '已取消打标' : '已标为领先标的');
+        await loadResults();
+      },
+    });
+    const deleteButton = () => el('button', { type: 'button', class: 'ghost danger', text: '删除', 'aria-label': `删除商品明细：${s.title || '未取得商品标题'}`,
+      onclick: (event) => confirmRemoval('删除这条商品明细？', '只删除本条采集观察，可以恢复。', event.currentTarget, async () => {
+        const { opId } = await projectData('/api/snapshot/delete', { batchId: s.batch_id, snapshotId: s.snapshot_id });
+        comparisonSelection.delete(s.snapshot_id);
+        await Promise.all([loadRuns(), loadResults()]);
+        toast('已删除一条商品明细。', { restore: async () => {
+          await projectData('/api/restore', { opId });
+          await Promise.all([loadRuns(), loadResults()]);
+        }, purge: { opId, description: '这条商品明细将永久删除，无法恢复。' } });
+        return $('toast-restore');
+      }),
+    });
+
+    if (resultView === 'cards') {
+      const card = el('article', { class: 'result-card' + (isLead ? ' is-lead' : '') + (counterView ? ' is-counter' : '') });
+      const top = el('div', { class: 'rc-top' });
+      const main = el('div', { class: 'rc-main' });
+      const titleP = el('p', { class: 'rc-title' });
+      titleP.append(el('button', { type: 'button', text: s.title || '未取得商品标题',
+        onclick: (event) => openProductDrawer(s, event.currentTarget) }));
+      main.append(titleP);
+      const meta = el('div', { class: 'rc-meta' });
+      if (isLead) meta.append(el('span', { class: 'rc-flag lead', text: '✓ 领先标的 · 经验信号' }));
+      if (counterView) meta.append(el('span', { class: 'rc-flag counter', text: '非领先样本' }));
+      meta.append(el('span', {}, [el('b', { text: '店铺：' }), s.shop_name || s.shop || '未获取']));
+      meta.append(el('span', {}, [el('b', { text: '站点：' }), snapshotSite(s) || '未获取']));
+      main.append(meta);
+      top.append(productImageButton(s), main);
+      const price = el('div', { class: 'rc-price' });
+      price.append(el('span', { class: 'num', text: s.price != null ? `¥${s.price}` : '未获取' }));
+      price.append(el('span', { class: 'sales', text: s.sales_display_band || '销量档未获取' }));
+      top.append(price);
+      card.append(top);
+      const foot = el('div', { class: 'rc-foot' });
+      foot.append(el('span', {}, [el('b', { text: '规格：' }), s.spec || '未获取']));
+      foot.append(el('span', {}, [el('b', { text: '报价：' }), '未获取']));
+      const select = el('input', { type: 'checkbox', 'aria-label': `选择候选：${s.title || '未取得商品标题'}`,
+        disabled: s.record_status !== 'stored', onchange: () => toggleSelect(select) });
+      select.checked = comparisonSelection.has(s.snapshot_id);
+      const addLabel = el('label', { class: 'rc-add' }, [select, ' 加入核对']);
+      foot.append(addLabel, markButton(), deleteButton());
+      card.append(foot);
+      if (s.field_status?.price === '值异常') card.append(el('div', { class: 'rc-note', text: '⚠ 价格字段异常，展示值不可直接用于判断。' }));
+      cardBox.append(card);
+      continue;
+    }
+
+    // 表格视图：保留原有列结构与交互
+    const select = el('input', { type: 'checkbox', 'aria-label': `选择候选：${s.title || '未取得商品标题'}`,
+      disabled: s.record_status !== 'stored', onchange: () => toggleSelect(select) });
+    select.checked = comparisonSelection.has(s.snapshot_id);
+    tableRows.push(el('tr', {}, [
       el('td', {}, [select]),
       el('td', {}, [productImageButton(s),
         el('button', { class: 'product-link', text: s.title || '未取得商品标题', onclick: (event) => openProductDrawer(s, event.currentTarget) }),
@@ -1133,47 +1471,33 @@ function renderResultTable() {
       renderCell('td', s.price ?? '未获取', { class: `price-column ${s.field_status?.price === '值异常' ? 'abnormal' : ''}` }),
       renderCell('td', [s.shop_name || s.shop, snapshotSite(s)].filter(Boolean).join(' / ') || '未获取'),
       renderCell('td', batchLabel(s.batch_id)),
-      el('td', {}, [
-        el('button', {
-          class: 'ghost', text: isLead ? '取消打标' : '打标',
-          onclick: async () => {
-            const out = await post('/api/marker', {
-              type: 'MARKER_SET', fingerprintId: row.fingerprintId, unset: isLead,
-            });
-            report(out, isLead ? '已取消打标' : '已标为领先标的');
-            await loadResults();
-          },
-        }),
-        el('button', { type: 'button', class: 'ghost danger', text: '删除', 'aria-label': `删除商品明细：${s.title || '未取得商品标题'}`,
-          onclick: (event) => confirmRemoval('删除这条商品明细？', '只删除本条采集观察，可以恢复。', event.currentTarget, async () => {
-            const { opId } = await projectData('/api/snapshot/delete', { batchId: s.batch_id, snapshotId: s.snapshot_id });
-            comparisonSelection.delete(s.snapshot_id);
-            await Promise.all([loadRuns(), loadResults()]);
-            toast('已删除一条商品明细。', { restore: async () => {
-              await projectData('/api/restore', { opId });
-              await Promise.all([loadRuns(), loadResults()]);
-            }, purge: { opId, description: '这条商品明细将永久删除，无法恢复。' } });
-            return $('toast-restore');
-          }),
-        }),
-      ]),
-    ]);
-    tbody.appendChild(tr);
+      el('td', {}, [markButton(), deleteButton()]),
+    ]));
   }
-  table.appendChild(tbody);
-  box.appendChild(table);
-  box.appendChild(el('div', { class: 'footnote', text: '「展示销量」是页面展示值，不等于真实销量；采购量也不等于销量。' }));
+  // 表格视图：行先收集到数组，再一次性包进 table，避免误吞工具条
+  if (resultView === 'table' && tableRows.length) {
+    const table = el('table');
+    table.appendChild(el('thead', {}, [el('tr', {}, [
+      el('th', { text: '对照' }), el('th', { text: '商品' }), el('th', { text: '展示价', class: 'price-column' }),
+      el('th', { text: '店铺 / 站点' }), el('th', { text: '轮次' }), el('th', { text: '操作' }),
+    ])]));
+    const tbody = el('tbody', {}, tableRows);
+    table.appendChild(tbody);
+    box.append(table);
+  }
+  const footnote = el('div', { class: 'footnote', text: '「展示销量」是页面展示值，不等于真实销量；采购量也不等于销量。未获取字段留空，不填 0。' });
+  (resultView === 'cards' ? cardBox : box).append(footnote);
 }
 
-function renderResultPagination() {
+function renderResultPagination(total = resultRows.length) {
   const nav = $('result-pagination');
   clearNode(nav);
-  nav.hidden = !resultRows.length;
+  nav.hidden = !total;
   if (nav.hidden) { $('result-page-status').textContent = ''; return; }
-  const pageCount = Math.ceil(resultRows.length / resultPageSize);
+  const pageCount = Math.ceil(total / resultPageSize);
   resultPage = Math.min(resultPage, pageCount);
   const first = (resultPage - 1) * resultPageSize + 1;
-  const text = `第 ${resultPage} / ${pageCount} 页，显示第 ${first}–${Math.min(first + resultPageSize - 1, resultRows.length)} 条，共 ${resultRows.length} 条`;
+  const text = `第 ${resultPage} / ${pageCount} 页，显示第 ${first}–${Math.min(first + resultPageSize - 1, total)} 条，共 ${total} 条`;
   $('result-page-status').textContent = text;
   const range = el('span', { class: 'footnote', text });
   const focusTable = () => {
@@ -1538,6 +1862,25 @@ async function loadConnectionStatus() {
     $('retail-api-state').textContent = (await api('/api/retail/status')).data.configured
       ? '已检测到接口配置。' : '尚未配置接口。';
   } catch { $('retail-api-state').textContent = '暂时无法检查接口状态。'; }
+  void loadApiUsage();
+}
+
+/** 成本账本只读展示：调用次数 + 配额提示；不含费用金额，不提供自动重试/切源入口。 */
+async function loadApiUsage() {
+  const box = $('api-usage');
+  if (!box) return;
+  try {
+    const result = await api('/api/api-usage');
+    const data = result?.data;
+    if (!data?.providers) { box.textContent = '暂无调用记录。'; return; }
+    const lines = Object.values(data.providers).map((p: any) => {
+      const base = `${p.label}：最近 ${p.total} 条记录（成功 ${p.ok}、空结果 ${p.empty}、配额 ${p.quota}、权限 ${p.denied}、其他失败 ${p.error}）`;
+      return p.notice ? `${base}。${p.notice}` : base;
+    });
+    box.textContent = lines.join('\n');
+  } catch {
+    box.textContent = '暂时无法读取本机调用记录。';
+  }
 }
 
 function bind() {
@@ -1590,6 +1933,13 @@ function bind() {
       if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
       showWorkspace(link.dataset.workspaceLink);
+    });
+  }
+  // 配置页分组导航：点击切组并滚动到分区顶部（不写 hash，避免与 workspace 路由冲突）
+  for (const button of document.querySelectorAll('#config-nav [data-config-goto]')) {
+    button.addEventListener('click', () => {
+      showConfigGroup(button.dataset.configGoto);
+      $('panel-config').scrollIntoView({ block: 'start' });
     });
   }
   window.addEventListener('popstate', () => {
@@ -1689,7 +2039,7 @@ function bind() {
         const result = await projectData('/api/direct-research/test', { provider });
         status.textContent = `测试完成，返回 ${result.count} 条商品。`;
       } catch (error) { status.textContent = error.message; }
-      finally { button.disabled = false; }
+      finally { button.disabled = false; void loadApiUsage(); }
     });
   }
   for (const button of document.querySelectorAll<HTMLButtonElement>('[data-install-skill]')) {
@@ -1738,6 +2088,12 @@ function bind() {
   $('scope-latest').addEventListener('click', () => setScope('latest'));
   $('scope-all').addEventListener('click', () => setScope('all'));
   $('scope-select').addEventListener('change', (e) => { if (e.target.value) setScope(e.target.value); });
+  $('btn-pin').addEventListener('click', () => {
+    // 已钉住时按钮统一为「取消钉住」：钉住后主区就是用来切轮对照的，再点即撤销。
+    if (pinnedSnapshot) unpinRound();
+    else pinCurrentRound();
+    syncPinButton();
+  });
   $('btn-clear-evidence').addEventListener('click', async () => {
     evidenceFilter = null;
     await loadResults();
@@ -1806,17 +2162,41 @@ function bind() {
     await loadState();
   });
 
+  // W1 领先优先：按钮即开关语义；幂等设值后重拉结果让排序真正生效，不整页 reload（保住 D 的按轮次查看状态）。
+  // 服务端 temp-sort 仍是排序的唯一事实源：每次发命令后重拉读的就是服务端结果；刷新恢复默认由 init 的 session/reset 负责。
   $('btn-temp-off').addEventListener('click', async () => {
-    await post('/api/temp-sort', { value: true });
+    const button = $('btn-temp-off');
+    const wasOn = button.getAttribute('aria-pressed') === 'true';
+    await post('/api/temp-sort', { value: wasOn }); // 当前开→关(value:true)；当前关→恢复(value:false)
+    button.setAttribute('aria-pressed', String(!wasOn));
+    button.textContent = wasOn ? '已关闭领先优先 · 点按恢复' : '领先标的优先';
     await loadResults();
-    toast('已临时关闭领先标的优先；刷新页面会恢复默认');
+    toast(wasOn ? '已临时关闭领先标的优先，按原序显示；刷新页面会恢复默认。' : '已恢复领先标的优先排序。');
   });
   $('btn-counter').addEventListener('click', async () => {
     evidenceFilter = null;
     counterView = !counterView;
-    $('btn-counter').textContent = counterView ? '返回全部' : '反例视图';
+    $('btn-counter').textContent = counterView ? '返回全部' : '只看非领先';
+    $('btn-counter').setAttribute('aria-pressed', String(counterView));
     await loadResults();
   });
+  // 本地筛选：有缺口的只改显示、不改 resultRows 与分母；counterView 走服务端，会改变结果集与分母
+  $('btn-gap').addEventListener('click', () => {
+    gapOnly = !gapOnly;
+    $('btn-gap').setAttribute('aria-pressed', String(gapOnly));
+    resultPage = 1;
+    renderResultTable();
+  });
+  // W1 视图切换：卡片 / 表格，只切渲染方式
+  const syncViewButtons = () => {
+    $('view-cards').setAttribute('aria-pressed', String(resultView === 'cards'));
+    $('view-table').setAttribute('aria-pressed', String(resultView === 'table'));
+    $('result-cards').hidden = resultView !== 'cards';
+    $('result-list').classList.toggle('hidden', resultView !== 'table');
+  };
+  $('view-cards').addEventListener('click', () => { resultView = 'cards'; syncViewButtons(); renderResultTable(); });
+  $('view-table').addEventListener('click', () => { resultView = 'table'; syncViewButtons(); renderResultTable(); });
+  syncViewButtons();
 
   $('btn-undo').addEventListener('click', async () => {
     report(await post('/api/undo', {}), '已撤销，可按 Ctrl/⌘+Z 或点「恢复」');
@@ -1913,6 +2293,7 @@ async function init() {
   await Promise.all([loadState(), loadSites(), loadRuns(), loadEffectivePlan()]);
   await loadProfessionalPlan();
   await loadResults();
+  syncPinButton(); // 刷新恢复钉住态后，工具栏按钮与 aria-pressed 必须同步
   if (workspaceView === 'results' && params.has('observation')) {
     const selected = resultRows.find(({ snapshot }) => snapshot.snapshot_id === params.get('observation') && snapshot.record_status === 'stored');
     if (selected) openProductDrawer(selected.snapshot, $('result-table-title'));
@@ -1931,8 +2312,12 @@ async function init() {
   }
   setInterval(() => {
     if (document.visibilityState !== 'visible') return;
-    loadResearchStatus().catch(() => {});
-    loadEffectivePlan().catch(() => {});
+    // 计划 / 调研状态只在工作台（results/tasks）有展示位，其余视图不必每轮拉。
+    // 采集进度兜底仍需跨视图：切到配置页时采集可能在后台完成，必须继续刷新 badge 与结果。
+    if (workspaceView === 'results' || workspaceView === 'tasks') {
+      loadResearchStatus().catch(() => {});
+      loadEffectivePlan().catch(() => {});
+    }
     if (!pollTimer) {
       api('/api/capture/status').then((r) => {
         if (!r.ok || taskKey(r.data) === displayedTask) return;
